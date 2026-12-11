@@ -86,7 +86,9 @@ Je peux ajouter au script du kata la vérification de version après lecture et 
 Lancer le script en local
 
 - constituer un .gitignore
-- test du script d'ingestion en local :
+- créer et activer le venv, puis installer les dépendances ;
+- test du script d'ingestion en local deux fois pour vérifier qu'il marche ;
+
 Bash
 cd ingestion
 python3 -m venv .venv
@@ -98,3 +100,14 @@ OUTPUT_DIR=./data/bronze \
 python src/ingest.py
 
 Tu devrais voir passer une dizaine de lignes de log (« 1000 / 9168 lignes récupérées »…), puis le chemin du fichier Parquet écrit. Relance la même commande : le script doit répondre que la version est déjà ingérée. Si c'est le cas, ton script est prêt et tu peux passer à l'étape 0 du kata.
+
+OUTPUT_DIR=./data/bronze est indispensable hors de Docker : sans lui, le script tenterait d'écrire dans /data à la racine du disque. Inutile de créer le dossier data/ : le script le crée lui-même. Dans le conteneur, c'est l'option -v "$(pwd)/data:/data" de docker run qui relie ce même dossier à /data.
+Résultat attendu : une dizaine de lignes de log (« 1000 / 9168 lignes récupérées »…), puis le chemin du fichier Parquet. Relance la même commande : le script doit répondre que la version est déjà ingérée. Si c'est le cas, passe à l'étape 0.
+
+
+- Creer à la racine le fichier pytest.ini
+- Ecrire le test pytest
+- scripts test dans repertoire tests 
+
+Bash
+pytest -q puis faire un 2e commit
