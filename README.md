@@ -811,3 +811,59 @@ L'étape 5 (multi-stage) permettra de retirer de l'image finale des outils comme
 
 Les 56 failles système, elles, dépendent de Debian : on ne pourra les réduire qu'en reconstruisant sur une image de base plus récente, quand les correctifs seront publiés.
 
+
+- Etape 3 : Ajout de variables d'environnement adatant python a la vie dasn un conteneur
+
+le Dockerfile
+
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY src/ ./src/
+CMD ["python", "src/ingest.py"]
+
+
+Action/Role de chaque variable
+
+PYTHONUNBUFFERED=1 : Python affiche ses sorties immédiatement au lieu de les garder en mémoire. C'est la plus importante des trois : sans elle, les logs d'un conteneur peuvent arriver en retard, ou se perdre si le conteneur s'arrête brutalement.
+PYTHONDONTWRITEBYTECODE=1 : Python n'écrit pas de fichiers .pyc (le cache de code compilé). Ils ne servent à rien dans un conteneur jetable, et poseront problème à l'étape 4 : un utilisateur non-root n'aura pas le droit d'écrire dans /app.
+PIP_DISABLE_PIP_VERSION_CHECK=1 : pip ne vérifie plus en ligne s'il existe une nouvelle version de lui-même. Un appel réseau inutile en moins, et un avertissement de moins dans les logs.
+
+À comprendre : sans PYTHONUNBUFFERED, les logs peuvent arriver en retard ou se perdre si le conteneur s'arrête. En production, quand Airflow ou Kubernetes lit les logs du conteneur, c'est un vrai problème.
+
+bash
+time docker build -t enedis-ingest:etape3 .
+
+Ce build réinstallera pip, même si tu n'as pas touché à requirements.txt. La ligne ENV est placée au-dessus de pip install : en ajoutant une couche à cet endroit, tu invalides le cache de toutes les couches suivantes. C'est acceptable ici, car ces variables ne changeront plus jamais. Tu paies ce coût une seule fois.
+
+3. Voir l'effet de PYTHONUNBUFFERED
+docker run --rm enedis-ingest:etape2 python -c "import time
+for i in range(5): print(i); time.sleep(1)"
+
+docker run --rm enedis-ingest:etape3 python -c "import time
+for i in range(5): print(i); time.sleep(1)"
+
+Avec l'étape 2, rien ne s'affiche pendant 5 secondes, puis les cinq chiffres arrivent d'un coup.
+Avec l'étape 3, un chiffre s'affiche chaque seconde.
+
+Imagine maintenant un job qui tourne une heure et plante à la 59e minute : avec l'étape 2, tu pourrais perdre tous les logs qui expliquent pourquoi.
+
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape3 --format '{{len .RootFS.Layers}}'
+etape3 424MB
+etape2 433MB
+etape1 505MB
+etape0 1.74GB
+
+
+1. Le cache n'a pas été invalidé comme je l'avais annoncé.
+
+Je t'avais dit qu'ajouter ENV en haut invaliderait toutes les couches suivantes. Tes logs montrent autre chose : WORKDIR et COPY requirements.txt sont restés en cache, et seul RUN pip install a été refait. Docker est plus fin que ce que je t'avais décrit : une variable d'environnement ne change rien à une copie de fichiers, mais elle peut changer le résultat d'une commande qui s'exécute. Docker refait donc seulement les RUN. La leçon reste la même (placer en haut ce qui change rarement), mais ma formulation était trop large.
+
+2. La taille a baissé de 9 Mo alors que j'annonçais « rien ne bouge ».
+
+L'explication la plus probable : PYTHONDONTWRITEBYTECODE était déjà active pendant le pip install. Pip n'a donc pas généré les fichiers .pyc de pandas, numpy et pyarrow, qui pèsent quelques Mo. C'est un effet de bord, pas le but de cette variable, mais il est réel.

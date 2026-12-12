@@ -62,7 +62,7 @@ def main() -> None:
         if total is not None and len(df) != total:
             log.error("Lignes annoncées : %s, reçues : %s", total, len(df))
             sys.exit(1)
-
+# une ligne de commentaire
     df = add_metadata(df, DATASET_ID, version)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name("data.parquet.tmp")
