@@ -144,3 +144,97 @@ docker compose down -v
 • Pourquoi postgres:17 et pas 18 : à partir de la version 18, l'image officielle range ses données à un autre emplacement, et le montage /var/lib/postgresql/data ne correspond plus. Si tu choisis la 18, vérifie dans sa documentation le chemin à monter.
 • Les secrets dans .env sont une première étape. Compose propose aussi une rubrique secrets: qui monte les mots de passe comme des fichiers plutôt que comme des variables d'environnement, visibles avec docker inspect. Garde-la en tête pour l'ADR.
 Commit : feat(compose): postgres avec volume et healthcheck, tag k2-etape-0.
+
+
+## Ajoutons le service et le volume au compose.yaml
+
+Le service ingest se place sous services:, au même niveau que postgres. Le volume bronze s'ajoute à la rubrique volumes: du bas, à côté de pgdata :
+
+services:
+  # ... postgres inchangé ...
+
+  ingest:
+    build:
+      context: ./ingestion
+      args:
+        VERSION: ${VERSION:-dev}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: enedis-ingest:${VERSION:-dev}
+    environment:
+      DATASET_ID: ${DATASET_ID}
+    volumes:
+      - bronze:/data
+
+volumes:
+  pgdata:
+  bronze:
+
+modification du yaml pour ajouter le service ingestion
+
+Comment lire la structure : chaque service est un bloc qui commence à 2 espaces (postgres:, ingest:). Tout ce qui lui appartient est décalé à 4 espaces (image, environment, healthcheck…), puis à 6 pour le niveau suivant. Une propriété appartient au dernier bloc situé au-dessus d'elle avec moins d'indentation. Ici, healthcheck à 4 espaces après ingest: appartenait donc à ingest.
+
+Trois astuces contre les problèmes d'indentation :
+
+Une ligne vide entre deux services, comme dans la version corrigée : on voit immédiatement où finit un bloc et où commence le suivant.
+Installe l'extension « YAML » de Red Hat dans VS Code. Elle reconnaît les fichiers compose.yaml, signale les propriétés inconnues ou mal placées et propose l'autocomplétion. Elle aurait souligné ce healthcheck mal placé.
+Vérifie le résultat, pas seulement la syntaxe. docker compose config affiche le fichier tel que compose l'a compris : un coup d'œil suffit pour voir sous quel service se trouve chaque propriété.
+
+pour verifier le resultat : utiliser la commande :
+
+bash
+docker compose config
+
+
+- 2. Construis l'image avec le bon commit
+bash
+docker compose config --quiet && echo "compose.yaml valide"
+GIT_SHA=$(git rev-parse --short HEAD) docker compose build ingest
+
+- Lancer le job 2 fois
+bash
+docker compose run --rm ingest     # 1er lancement : 9 168 lignes écrites
+docker compose run --rm ingest     # 2e lancement : « Version … déjà ingérée »
+
+- Regarder dans le volume
+Un volume nommé n'est pas un dossier de ton Mac : on l'inspecte depuis un conteneur jetable.
+
+docker volume ls                   # le volume s'appelle enedis_bronze (nom du projet + nom du volume)
+docker run --rm -v enedis_bronze:/data alpine find /data -name "*.parquet"
+docker run --rm -v enedis_bronze:/data alpine ls -ln /data   # propriétaire : UID 1000
+
+alpine n'est pas un répertoire : c'est une image Docker, celle d'une distribution Linux minuscule (quelques Mo). Docker l'a téléchargée la première fois (Pulling from library/alpine), puis l'a utilisée comme boîte à outils jetable.
+
+
+
+Pourquoi en avoir besoin ? Ton volume enedis_bronze n'existe pas sur ton Mac au sens d'un dossier que tu pourrais ouvrir dans le Finder. Sur macOS, Docker Desktop fait tourner une petite machine virtuelle Linux, et c'est à l'intérieur de celle-ci que vivent les volumes. Le seul moyen de regarder dedans est de monter le volume dans un conteneur et d'y lancer des commandes.
+
+La commande se lit ainsi :
+
+
+docker run --rm  -v enedis_bronze:/data  alpine  find /data -name "*.parquet"
+           │     │                       │       └── la commande lancée dans le conteneur
+           │     │                       └── l'image utilisée : un Linux minimal
+           │     └── monte le volume enedis_bronze dans le dossier /data du conteneur
+           └── supprime le conteneur une fois la commande terminée
+
+Le conteneur démarre, exécute find, affiche le résultat et disparaît. Il ne reste rien, à part l'image alpine en cache pour la prochaine fois.
+
+On aurait pu utiliser n'importe quelle image contenant find et ls, y compris la tienne (enedis-ingest). On prend alpine par habitude : elle est minuscule et se télécharge en une seconde. Pour ce genre d'inspection ponctuelle, utiliser latest est acceptable. La règle d'épingler les versions s'applique aux images de ta plateforme, pas à un outil jetable.
+
+Et le résultat est bon : le fichier data.parquet est bien dans le volume, sous la partition de la version publiée. Il ne reste qu'à vérifier le propriétaire :
+
+docker run --rm -v enedis_bronze:/data alpine ls -ln /data   # propriétaire : UID 1000
+total 4
+drwxr-xr-x    3 1000     1000          4096 Dec 12 21:53 bronze
+
+À comprendre :
+• docker compose run plutôt que up pour un job. run lance une exécution ponctuelle et affiche sa sortie ; --rm supprime le conteneur à la fin. up est fait pour démarrer des services durables. À l'étape 5, l'enchaînement automatique des jobs utilisera up avec des conditions.
+• Le volume nommé règle le piège de l'UID du kata 1. À sa création, Docker initialise un volume nommé avec le contenu et les droits du dossier de l'image monté à cet endroit. Ton image crée /data pour l'utilisateur app (UID 1000) : le volume lui appartient donc d'emblée, sur Mac comme sur un serveur Linux. Avec un montage de dossier (./data:/data), ce serait le dossier de l'hôte qui imposerait ses droits.
+• Le revers : ton notebook d'exploration ne voit pas ce volume. C'est un compromis classique entre portabilité (volume nommé) et accès direct depuis l'hôte (montage de dossier). Pour l'exploration, tu gardes ton data/ local du kata 1.
+• ${VERSION:-dev} : valeur par défaut si la variable n'est pas définie. Le même compose sert en local et, plus tard, en CI avec une vraie version.
+• L'idempotence se vérifie aussi ici : le job du kata 1 ne réécrit pas une version déjà ingérée, même dans un autre environnement.
+Commit : feat(compose): service ingest et volume bronze, tag k2-etape-1.
+
+Le dossier bronze appartient bien à 1000:1000, l'utilisateur et le groupe app de ton image. Docker a initialisé le volume avec les droits du dossier /data de l'image, sans aucun réglage de ta part. Sur un serveur Linux, ce même volume fonctionnerait à l'identique : le piège des droits de l'étape 4 du kata 1 ne se pose pas avec un volume nommé.
+
+L'étape 1 est validée.

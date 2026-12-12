@@ -18,5 +18,18 @@ services:
       retries: 10
       start_period: 10s
 
+  ingest:
+    build:
+      context: ./ingestion
+      args:
+        VERSION: ${VERSION:-dev}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: enedis-ingest:${VERSION:-dev}
+    environment:
+      DATASET_ID: ${DATASET_ID}
+    volumes:
+      - bronze:/data
+
 volumes:
   pgdata:
+  bronze:
