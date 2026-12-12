@@ -638,3 +638,11 @@ C'est la phrase clé de ton ADR : « Passer de python:3.13 à python:3.13-slim d
 Il ne reste qu'une case vide pour l'étape 1 : le temps de rebuild. Ajoute une ligne de commentaire dans src/ingest.py, puis lance time docker build -t enedis-ingest:etape1 .. Ensuite, commite l'étape 1 :
 C'est l'argument central de ton ADR : en passant à slim, tu ne corriges aucune faille, tu retires les logiciels qui les portent.
 
+
+temps de rebuild
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/wcgb6pwhzfa34jyv1w53taz6s
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape1 .  0.54s user 0.30s system 0% cpu 1:37.99 total
+
