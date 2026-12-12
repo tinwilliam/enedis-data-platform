@@ -67,7 +67,7 @@ Python 3.13, Docker (Docker Desktop sur macOS), Git.
 cd ingestion
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt
 
 pytest -q
 
@@ -114,17 +114,23 @@ Le premier lancement télécharge les 9 168 lignes. Le second répond `Version �
 
 Aucune clé d'API n'est nécessaire : le jeu de données est public. Une éventuelle clé passerait par une variable d'environnement, jamais par le code ni l'image.
 
-## Le jeu de données
+## Le jeu de données et son exploration
 
-[`consommation-electrique-par-secteur-dactivite-region`](https://opendata.enedis.fr/datasets/consommation-electrique-par-secteur-dactivite-region) : consommation électrique annuelle par secteur d'activité (résidentiel, tertiaire, industrie, agriculture) et par région, depuis 2011. Volume volontairement faible (9 168 lignes) pour garder des tests rapides ; passer à la maille commune ne demande que de changer `DATASET_ID`.
+[`consommation-electrique-par-secteur-dactivite-region`](https://opendata.enedis.fr/datasets/consommation-electrique-par-secteur-dactivite-region) : consommation électrique annuelle du réseau Enedis par catégorie de clients (résidentiel, professionnels, entreprises), secteur d'activité et région, de 2011 à 2025. Volume volontairement faible (9 168 lignes) pour garder des tests rapides ; passer à la maille commune ne demande que de changer `DATASET_ID`.
 
-Observations utiles pour la suite (couche silver et qualité de données) :
-
-- **Jeu virtuel** (`isVirtual: true`) : il assemble deux jeux « enfants » et exclut le total national (`code_region = Fr`). Il n'a pas de fichier propre, d'où la lecture par `/lines`.
-- **Pagination par curseur** (`after=…`) : pas de doublon ni de ligne sautée si les données changent pendant la lecture. Le script suit le lien `next` sans jamais reconstruire l'URL.
+Observations utiles pour la suite (couche silver et qualité de données) coté API :
+- **Jeu virtuel:** (`isVirtual: true`) qui assemble deux jeux « enfants » et exclut le total national (`code_region = Fr`), sans fichier propre, d'où une lecture par `/lines`. 
+- **Pagination par curseur** (`after=…`) évite doublons et ligne sautée si les données changent pendant la lecture. Le script suit le lien `next` sans jamais reconstruire l'URL.
 - **Schéma variable** : `code_secteur_naf2` est absent de certaines lignes.
 - **Colonnes techniques** Data Fair (`_id`, `_i`, `_rand`, `_score`) : conservées en bronze, à retirer en silver.
 - **Types et valeurs à contrôler** : `annee` est publiée en texte ; `code_grand_secteur` peut valoir `INCONNU` ; `nombre_de_mailles_secretisees` reflète le secret statistique.
+
+Le bronze a ensuite été exploré dans [`notebooks/exploration_bronze.ipynb`](notebooks/exploration_bronze.ipynb) avant toute transformation. Principaux constats :
+
+- **Une rupture de série en 2018, due au découpage et non à la consommation.** Jusqu'en 2017, les petits professionnels forment un seul secteur (≈ 41 TWh) ; à partir de 2018, ils sont ventilés entre tertiaire, agriculture, industrie et secteur inconnu. Par grand secteur, le tertiaire semble bondir de 30 % ; par catégorie de clients, aucune rupture. Les analyses pluriannuelles doivent donc se faire par catégorie.
+- **Une table large qui mélange trois natures de données** (45 colonnes) : la consommation, toutes catégories ; la thermosensibilité, résidentiel seulement et 9 années ; des attributs régionaux de logement et de population, recopiés sur les lignes. La couche silver les séparera en une table de faits et des tables de dimension.
+- **Une qualité élevée sur l'essentiel** : clé (année, région, catégorie, secteur, NAF) unique, aucun doublon, aucune valeur négative, et `conso_totale_mwh = nb_sites × conso_moyenne_mwh` sur 100 % des lignes.
+- **Des limites à documenter** : `annee` publiée en texte ; secret statistique sur 1,4 % des lignes (totaux sous-estimés) ; une anomalie de double comptage possible, mesurée à moins de 0,001 % du total ; et une couverture limitée au réseau Enedis (sans les sites raccordés à RTE ni les distributeurs locaux).
 
 ## Structure
 
@@ -133,7 +139,10 @@ ingestion/
 ├── src/ingest.py              # job d'ingestion
 ├── tests/test_ingest.py       # tests unitaires (pytest)
 ├── pytest.ini                 # pythonpath = src
-├── requirements.txt           # dépendances épinglées
+├── requirements.txt           # dépendances de production, épinglées
+├── requirements-dev.txt       # outils de développement : pytest, jupyterlab, matplotlib
+├── notebooks/
+│   └── exploration_bronze.ipynb   # exploration du bronze et constats pour la silver
 ├── Dockerfile                 # build multi-stage deps / test / runtime
 ├── .dockerignore
 ├── .gitignore
@@ -148,8 +157,3 @@ ingestion/
 2. **Kata 3** : CI GitHub Actions (lint, tests, build, scan Trivy, publication de l'image).
 3. Passage sur AWS : bronze sur S3, infrastructure en Terraform, catalogue Glue et requêtes Athena.
 4. Agrégats de consommation à la demi-heure : chargement incrémental, backfills, puis simulation de flux en streaming.
-
-
-
-
-Ajout d'une partie exploration des données brutes
