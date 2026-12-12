@@ -30,6 +30,23 @@ services:
     volumes:
       - bronze:/data
 
+  load:
+    build:
+      context: ./load
+      args:
+        VERSION: ${VERSION:-dev}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: enedis-load:${VERSION:-dev}
+    environment:
+      DATASET_ID: ${DATASET_ID}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    volumes:
+      - bronze:/data:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
 volumes:
   pgdata:
   bronze:

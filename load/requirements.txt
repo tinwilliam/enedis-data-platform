@@ -1,0 +1,4 @@
+pandas==2.2.3
+pyarrow==23.0.1
+SQLAlchemy==2.1.10
+psycopg[binary]==3.3.10

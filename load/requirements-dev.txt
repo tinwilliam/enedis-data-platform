@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Outils de développement : jamais installés dans l'image Docker
+pytest
