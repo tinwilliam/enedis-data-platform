@@ -4,6 +4,17 @@ Job batch Python qui récupère un jeu de données de l'open data Enedis, ajoute
 
 > Premier projet du fil rouge `enedis-data-platform` : construire une plateforme de données de bout en bout (ingestion, médaillon, orchestration, CI/CD, infrastructure as code) sur les données de consommation électrique d'Enedis.
 
+
+## Technologies utilisées
+
+![Python](https://img.shields.io/badge/Python_3.13-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![pandas](https://img.shields.io/badge/pandas-150458?style=for-the-badge&logo=pandas&logoColor=white)
+![pytest](https://img.shields.io/badge/pytest-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white)
+![Jupyter](https://img.shields.io/badge/Jupyter-F37626?style=for-the-badge&logo=jupyter&logoColor=white)
+![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)
+
+
 ## Résultats
 
 L'image a été construite en 7 étapes, chacune mesurée et commitée (tags Git `etape-0` à `etape-6`).
