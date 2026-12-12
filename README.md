@@ -106,8 +106,125 @@ Résultat attendu : une dizaine de lignes de log (« 1000 / 9168 lignes récupé
 
 
 - Creer à la racine le fichier pytest.ini
-- Ecrire le test pytest
+- Ecrire le test pytest : test unitaire sur metadata
 - scripts test dans repertoire tests 
 
 Bash
 pytest -q puis faire un 2e commit
+
+
+A chaque etape on va modifier, reconstruire, mesurer, commiter avec les commandes suivantes
+
+Bash
+# Taille de l'image
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+
+# Temps de build (relance après avoir modifié UNIQUEMENT src/ingest.py)
+time docker build -t enedis-ingest:etapeN .
+
+# Couches et ce qui les alourdit
+docker history enedis-ingest:etapeN
+
+# Pour lanceer le conteneur a n'importe quel étape :
+
+docker run --rm -e DATASET_ID=<ton_dataset> -v "$(pwd)/data:/data" enedis-ingest:etapeN
+
+
+- etape 0 : Dockerfile naïf
+
+bash
+time docker build -t enedis-ingest:etape0 .
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+
+==>
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape0 .  6.08s user 4.60s system 1% cpu 14:00.37 total
+etape0 1.74GB
+explication :
+Ces chiffres sont parlants, et ils sont plus élevés que l'ordre de grandeur que j'avais annoncé (1,2 Go), ce qui les rend encore plus instructifs.
+
+Pourquoi 1,74 Go ? Ma décomposition probable :
+
+environ 1 Go pour l'image python:3.13 complète, avec compilateurs et outils de développement ;
+environ 300 Mo pour pandas et pyarrow installés par pip ;
+encore plusieurs centaines de Mo copiés par COPY . /app, notamment ton .venv/, qui contient une deuxième copie de pandas et pyarrow, plus .git/ et data/.
+
+Pourquoi 14 minutes ? Le 1% cpu est l'indice : ta machine a passé ces 14 minutes à attendre le réseau, pas à calculer. C'est surtout le téléchargement de l'image de base, puis celui des paquets Python. Ce premier temps n'est donc pas représentatif. Le chiffre intéressant est celui du rebuild, puisque l'image de base est maintenant en cache.
+
+Le message docker scout quickview qui s'est affiché est une suggestion de Docker pour scanner les vulnérabilités.
+
+
+Il fonctionne mais est très lourd ...
+Il fonctionne. Mesure la taille et le temps de rebuild après une modification d'une ligne de ingest.py. Les dépendances se réinstallent à chaque changement de code.
+À comprendre : chaque instruction crée une couche ; dès qu'une couche change, toutes les suivantes sont reconstruites. Ici, COPY . /app change à chaque modification de code, donc le pip install qui suit est rejoué.
+
+# 3. Lancer le conteneur sur un dossier vierge
+docker run --rm \
+  -e DATASET_ID=consommation-electrique-par-secteur-dactivite-region \
+  -v "$(pwd)/data-docker:/data" \
+  enedis-ingest:etape0
+
+# 4. Ajouter "# kata etape 0" en haut de src/ingest.py, puis :
+time docker build -t enedis-ingest:etape0 .
+
+# 5. Voir ce qui a été copié dans l'image
+docker run --rm enedis-ingest:etape0 ls -la /app
+
+
+                                                                                                                                                                        
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/uxlqsc4li4x3bxak2rn98j6by                                                              
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape0 .  1.50s user 0.94s system 0% cpu 5:46.63 total
+total 64
+drwxr-xr-x 9 root root  4096 Dec 12 00:25 .
+drwxr-xr-x 1 root root  4096 Dec 12 00:31 ..
+drwxr-xr-x 7 root root  4096 Dec 11 23:58 .git
+-rw-r--r-- 1 root root    51 Dec 11 22:46 .gitignore
+drwxr-xr-x 3 root root  4096 Dec 11 23:35 .pytest_cache
+drwxr-xr-x 5 root root  4096 Dec 11 23:09 .venv
+-rw-r--r-- 1 root root   109 Dec 11 22:50 Dockerfile
+-rw-r--r-- 1 root root 11067 Dec 12 00:20 README.md
+drwxr-xr-x 3 root root  4096 Dec 11 23:16 data
+drwxr-xr-x 3 root root  4096 Dec 12 00:25 data-docker
+-rw-r--r-- 1 root root    25 Dec 11 23:31 pytest.ini
+-rw-r--r-- 1 root root    46 Dec 11 20:49 requirements.txt
+drwxr-xr-x 3 root root  4096 Dec 11 23:45 src
+drwxr-xr-x 3 root root  4096 Dec 11 23:45 tests
+
+
+data-docker/ sur le Mac.
+
+2. Le chiffre clé de l'étape : 5 min 46 pour un simple commentaire ajouté
+
+Dans les logs du build :
+
+CACHED [1/4] FROM python:3.13 : l'image de base est réutilisée, ce qui prend 0 seconde ;
+[2/4] COPY . /app : la couche est refaite, puisque ingest.py a changé ;
+[4/4] RUN pip install : 343 secondes, car cette couche vient après le COPY qui a changé, donc Docker la refait aussi.
+
+Résultat : tu as réinstallé pandas et pyarrow pour avoir ajouté une ligne de commentaire. Dans une CI qui reconstruit l'image à chaque commit, ce serait près de 6 minutes perdues à chaque fois. L'étape 2 ramènera ce temps à quelques secondes, simplement en changeant l'ordre des lignes.
+
+3. Ce que contient /app : tout ton projet, y compris ce qui ne devrait pas y être
+
+Dans l'image	Problème
+.venv/	une deuxième copie de pandas et pyarrow, compilée pour macOS et inutilisable dans un conteneur Linux
+.git/	tout l'historique de ton dépôt, qui pourrait contenir un secret commité par erreur
+data/ et data-docker/	des données dans une image de code : l'image grossit avec les données
+.pytest_cache/	des fichiers temporaires sans intérêt
+
+Note que ton .gitignore n'a eu aucun effet ici : Docker ne le lit pas. Il lit uniquement le .dockerignore, et le build indique transferring context: 2B, signe que ce fichier est vide ou absent.
+
+Chiffrons le poids de ces dossiers :
+bash
+docker run --rm enedis-ingest:etape0 du -sh /app/.venv /app/.git /app/data /app/data-docker
+249M    /app/.venv
+280K    /app/.git
+608K    /app/data
+608K    /app/data-docker
+
+
+- etape 1 Image de base et .dockerignore
