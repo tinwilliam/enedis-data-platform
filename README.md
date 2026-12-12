@@ -1206,3 +1206,205 @@ Les vulnérabilités restent à 0 critique / 62 hautes. Comme prévu, le multi-s
 
 L'étape 5 est la seule où la taille augmente un peu. Ce n'est pas un problème : elle apporte une garantie (aucune image sans tests réussis) qui vaut bien 11 Mo. C'est un compromis typique à expliquer dans l'ADR.
 
+
+Étape 6 — Prête pour la production
+• Épingle la version de l'image de base (python:3.13.12-slim, ou mieux par digest @sha256:...) : un build d'aujourd'hui et un build dans 6 mois doivent donner la même chose.
+• Ajoute des labels OCI : org.opencontainers.image.source, version, revision (le commit Git).
+• Aucun secret dans l'image : vérifie avec docker history --no-trunc qu'aucun token n'apparaît. Les secrets arrivent au lancement (-e, --env-file, puis plus tard AWS Secrets Manager ou un Secret Kubernetes).
+• Scanne les vulnérabilités avec docker scout cves enedis-ingest:etape6 ou trivy image enedis-ingest:etape6.
+• Codes de sortie : provoque une erreur (mauvais DATASET_ID) et vérifie que echo $? renvoie autre chose que 0. C'est ce code qu'Airflow ou Kubernetes lit pour savoir si le job a réussi.
+À comprendre : pourquoi pas de HEALTHCHECK ici ? Parce que c'est un job batch qui démarre, travaille et s'arrête. Le healthcheck sert aux services qui tournent en continu (une API, un serveur Airflow). Savoir dire quand une bonne pratique ne s'applique pas, c'est exactement le jugement que tu veux montrer.
+
+
+On commence par celui qui touche au code, pour pouvoir tout tester d'un coup ensuite.
+
+1. Monter pyarrow (dans ton venv local d'abord)
+Dans requirements.txt, remplace pyarrow==18.1.0 par pyarrow==23.0.1. Puis, avant de toucher à Docker, vérifie en local que rien ne casse :
+bash
+source .venv/bin/activate
+pip install -r requirements.txt
+pytest -q
+DATASET_ID=consommation-electrique-par-secteur-dactivite-region \
+OUTPUT_DIR=./data-etape6 \
+python src/ingest.py
+
+C'est une montée de version majeure (18 → 23) : les tests et une vraie ingestion dans un dossier neuf sont le minimum avant de l'accepter. 
+Ajout de data-etape6/ au .gitignore.
+
+Changement du Dockerfile final
+
+# Image de base épinglée par digest : un build d'aujourd'hui = un build dans 6 mois
+ARG PYTHON_IMAGE=python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+
+# ---------- Étape 1 : dépendances de production ----------
+FROM ${PYTHON_IMAGE} AS deps
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# ---------- Étape 2 : tests ----------
+FROM deps AS test
+RUN pip install --no-cache-dir pytest
+COPY pytest.ini .
+COPY src/ ./src/
+COPY tests/ ./tests/
+RUN pytest -q && touch /tests-passed
+
+# ---------- Étape 3 : image d'exécution ----------
+FROM ${PYTHON_IMAGE} AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /data && chown app:app /data
+COPY --from=test /tests-passed /tmp/tests-passed
+COPY --from=deps /opt/venv /opt/venv
+WORKDIR /app
+COPY src/ ./src/
+USER app
+
+# Métadonnées OCI, en dernier pour ne pas casser le cache
+ARG VERSION=dev
+ARG GIT_SHA=unknown
+LABEL org.opencontainers.image.title="enedis-ingest" \
+      org.opencontainers.image.description="Ingestion des données open data Enedis vers la couche bronze" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${GIT_SHA}"
+
+CMD ["python", "src/ingest.py"]
+
+
+Les nouveautés :
+
+ARG PYTHON_IMAGE avec un digest @sha256:. Le tag 3.13-slim est mobile : Docker Hub le fait pointer vers une nouvelle image à chaque mise à jour. Le digest, lui, désigne une image précise et immuable. C'est celui que Docker a affiché dans tes logs de build. L'ARG évite de le répéter dans les deux FROM.
+Le revers de la médaille : tu ne reçois plus automatiquement les correctifs de sécurité de Debian. Il faudra mettre ce digest à jour régulièrement, à la main ou avec un outil comme Dependabot ou Renovate. C'est un vrai compromis, à noter dans ton ADR : reproductibilité contre mises à jour automatiques.
+Les LABEL OCI décrivent l'image : version et commit Git d'origine. En production, n'importe qui peut savoir d'où vient une image avec docker inspect. Ils sont placés à la fin, car le commit change à chaque build : plus haut, ils invalideraient le cache de toutes les couches suivantes.
+
+3. Build avec les métadonnées
+time docker build \
+  --build-arg VERSION=0.6.0 \
+  --build-arg GIT_SHA=$(git rev-parse --short HEAD) \
+  -t enedis-ingest:etape6 .
+
+docker inspect enedis-ingest:etape6 --format '{{json .Config.Labels}}' | python3 -m json.tool
+
+4. Aucun secret dans l'image
+
+docker history --no-trunc enedis-ingest:etape6 | grep -iE "key|token|secret|password"
+docker inspect enedis-ingest:etape6 --format '{{.Config.Env}}'
+
+
+Tout se passe bien. La montée de version de pyarrow fonctionne en local, et les quatre labels apparaissent bien, avec le commit 7632087. N'importe qui pourra désormais retrouver de quelle version du code provient l'image.
+
+Le contrôle des secrets : c'est une fausse alerte, et c'est instructif
+
+La recherche a trouvé deux lignes, mais aucune n'est un secret :
+
+GPG_KEY=7169605F... est l'empreinte de la clé publique du responsable des versions de Python. L'image de base s'en sert pour vérifier que le Python téléchargé n'a pas été falsifié. Une clé publique est faite pour être partagée : ce n'est pas un secret.
+La longue ligne RUN contient le mot --recv-keys, la commande qui télécharge cette même clé publique.
+
+Toutes deux viennent de l'image de base officielle, pas de ton Dockerfile. La leçon : un simple grep produit des faux positifs. En pratique, on utilise un outil dédié qui reconnaît les vrais formats de secrets (clés AWS, tokens GitHub…). Trivy en propose un :
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --scanners secret enedis-ingest:etape6
+
+  Un détail intéressant dans les variables : PYTHON_VERSION=3.13.18
+
+Le Python de ton image est en #3.13.18, alors que ton Mac est en 3.13.12. Ce n'est pas grave : entre deux versions correctives (le dernier chiffre), il n'y a que des corrections de bugs et de sécurité, pas de changement de comportement. Mais c'est exactement le genre d'écart que le digest fige désormais. Ton image restera en 3.13.18 tant que tu ne mettras pas le digest à jour. Pense aussi à corriger dans le kata la version indiquée à l'étape 6 (python:3.13.12-slim), qui ne correspond pas à l'image réelle.
+
+5. Des codes de sortie fiables
+
+bash
+# Jeu de données inexistant : l'API renvoie une erreur
+docker run --rm -e DATASET_ID=jeu-qui-n-existe-pas enedis-ingest:etape6
+echo "Code de sortie : $?"
+
+# DATASET_ID manquant
+docker run --rm enedis-ingest:etape6
+echo "Code de sortie : $?"
+
+Traceback (most recent call last):
+  File "/app/src/ingest.py", line 77, in <module>
+    main()
+    ~~~~^^
+  File "/app/src/ingest.py", line 53, in main
+    version = get_metadata(session, DATASET_ID)["finalizedAt"]
+              ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/app/src/ingest.py", line 23, in get_metadata
+    resp.raise_for_status()
+    ~~~~~~~~~~~~~~~~~~~~~^^
+  File "/opt/venv/lib/python3.13/site-packages/requests/models.py", line 1024, in raise_for_status
+    raise HTTPError(http_error_msg, response=self)
+requests.exceptions.HTTPError: 404 Client Error: Not Found for url: https://opendata.enedis.fr/data-fair/api/v1/datasets/jeu-qui-n-existe-pas
+Code de sortie : 1
+Traceback (most recent call last):
+  File "/app/src/ingest.py", line 14, in <module>
+    DATASET_ID = os.environ["DATASET_ID"]          # obligatoire : échoue tôt si absent
+                 ~~~~~~~~~~^^^^^^^^^^^^^^
+  File "<frozen os>", line 717, in __getitem__
+KeyError: 'DATASET_ID'
+Code de sortie : 1
+
+Les deux doivent afficher une erreur et un code différent de 0. C'est ce que lira Airflow pour savoir que le job a échoué.
+
+6. Mesures
+
+Rebuild, taille, couches, et surtout le scan Trivy : avec pyarrow 23.0.1, la partie Python devrait passer de 6 à 5 failles hautes.
+
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape6 --format '{{len .RootFS.Layers}}'
+etape6 449MB
+etape5 435MB
+etape4 448MB
+etape3 424MB
+etape2 433MB
+etape1 505MB
+etape0 1.74GB
+9
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --severity CRITICAL,HIGH enedis-ingest:etape6 2>/dev/null | grep "Total:"
+
+  Total: 56 (HIGH: 56, CRITICAL: 0)
+Total: 5 (HIGH: 5, CRITICAL: 0)
+
+449 Mo, 9 couches, 0 critique / 61 hautes (56 système, 5 Python). J'ai aussi corrigé dans le kata la version de Python indiquée à l'étape 6, qui est maintenant python:3.13.18-slim.
+
+Codes de sortie : les deux cas fonctionnent. Le jeu de données inexistant provoque une erreur 404, et la variable manquante une KeyError. Dans les deux cas, le code de sortie est 1 : Airflow ou Kubernetes sauront que le job a échoué. Tu remarqueras que la variable manquante fait échouer le job dès le démarrage, avant le moindre appel réseau. C'est le principe « échouer tôt » : on détecte une mauvaise configuration le plus vite possible.
+
+Une piste d'amélioration pour plus tard : ces erreurs remontent sous forme de traceback Python complet. En production, on préfère souvent attraper l'erreur dans main() et écrire un message de log clair (« Jeu de données introuvable : jeu-qui-n-existe-pas »), tout en sortant avec le code 1. Les logs sont plus lisibles, et le résultat pour l'orchestrateur est le même.
+
+La montée de pyarrow a fonctionné : la partie Python passe de 6 à 5 failles hautes. C'est la première faille du kata corrigée par une action sur ton code et non par un changement d'image de base.
+
+Elle a un coût, en revanche : 14 Mo de plus (449 contre 435). La version 23 de pyarrow est plus lourde que la 18. Encore un compromis à noter dans ton ADR : une faille corrigée contre 14 Mo, un choix évident pour une faille de sécurité.
+
+Il me manque un seul chiffre : le temps de rebuild. Ajoute une ligne de commentaire dans src/ingest.py, puis :
+
+time docker build \
+  --build-arg VERSION=0.6.0 \
+  --build-arg GIT_SHA=$(git rev-parse --short HEAD) \
+  -t enedis-ingest:etape6 .
+
+  What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build --build-arg VERSION=0.6.0 --build-arg  -t enedis-ingest:etape6 .  0.29s user 0.13s system 16% cpu 2.605 total
+
+
+Étape	                    Taille	    Rebuild	        Couches	    Critiques / hautes
+0 — Naïf	                1 740 Mo	346 s	        10	        5 / 494
+1 — slim + .dockerignore	505 Mo	    98 s	        7	        0 / 62
+2 — Ordre des couches	    433 Mo	    5 s	            8	        0 / 62
+3 — Variables Python	    424 Mo	    2 s	            8	        0 / 62
+4 — Non-root	            424 Mo	    3 s	            9	        0 / 62
+5 — Multi-stage + tests	    435 Mo	    2 s	            9	        0 / 62
+6 — Production	            449 Mo	    3 s	            9	        0 / 61
+
+Entre l'étape 0 et l'étape 6 : une image 4 fois plus légère, un rebuild 115 fois plus rapide, aucune faille critique (contre 5) et 8 fois moins de failles hautes. Et surtout, l'image a acquis des garanties qui ne se voient pas dans les chiffres : un utilisateur sans privilèges, des tests obligatoires avant toute image, une base figée et traçable, et des codes de sortie fiables.

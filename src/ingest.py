@@ -73,5 +73,6 @@ def main() -> None:
 # une ligne de commentaire
 # une ligne de commentaire
 # une ligne de commentaire
+# une ligne de commentaire
 if __name__ == "__main__":
     main()

@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 data-docker/
 data-etape4/
+data-etape6/
+Questionnement.md
