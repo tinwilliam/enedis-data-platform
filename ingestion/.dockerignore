@@ -9,3 +9,4 @@ __pycache__/
 .gitignore
 .dockerignore
 .DS_Store
+notebooks/

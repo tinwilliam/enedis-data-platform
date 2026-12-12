@@ -148,3 +148,8 @@ ingestion/
 2. **Kata 3** : CI GitHub Actions (lint, tests, build, scan Trivy, publication de l'image).
 3. Passage sur AWS : bronze sur S3, infrastructure en Terraform, catalogue Glue et requêtes Athena.
 4. Agrégats de consommation à la demi-heure : chargement incrémental, backfills, puis simulation de flux en streaming.
+
+
+
+
+Ajout d'une partie exploration des données brutes

@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# Outils de développement : jamais installés dans l'image Docker
+pytest==9.2.0
+jupyterlab==4.6.7
+matplotlib==3.11.2
