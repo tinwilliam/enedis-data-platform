@@ -7,4 +7,4 @@ __pycache__/
 .pytest_cache/
 .env
 .gitignore
-.dockerignore
+.dockerignore.DS_Store
