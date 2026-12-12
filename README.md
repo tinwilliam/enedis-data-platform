@@ -131,6 +131,17 @@ docker run --rm -e DATASET_ID=<ton_dataset> -v "$(pwd)/data:/data" enedis-ingest
 
 
 - etape 0 : Dockerfile naïf
+FROM python:3.13
+COPY . /app
+WORKDIR /app
+RUN pip install -r requirements.txt
+CMD ["python", "src/ingest.py"]
+
+
+
+
+
+
 
 bash
 time docker build -t enedis-ingest:etape0 .
@@ -231,6 +242,16 @@ docker run --rm enedis-ingest:etape0 du -sh /app/.venv /app/.git /app/data /app/
 
 - Étape 1 — Image de base et .dockerignore
 • Remplace python:3.13 par python:3.13-slim dans le dockerfile.
+FROM python:3.13
+COPY . /app
+WORKDIR /app
+RUN pip install -r requirements.txt
+CMD ["python", "src/ingest.py"]
+
+
+
+
+
 • Crée un .dockerignore : .git, .venv, __pycache__, data/, *.parquet, .env.
 À comprendre : l'image complète embarque des compilateurs et des outils inutiles en production. Le .dockerignore réduit le contexte envoyé au daemon et empêche de copier par erreur un .env ou des données dans l'image. Note aussi pourquoi tu n'as pas choisi alpine : les wheels de pandas et pyarrow ne sont pas prévues pour musl, donc compilation longue ou échec.
 
@@ -645,4 +666,148 @@ View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux
 What's next:
     View a summary of image vulnerabilities and recommendations → docker scout quickview 
 docker build -t enedis-ingest:etape1 .  0.54s user 0.30s system 0% cpu 1:37.99 total
+
+
+
+Tableau de mesures
+
+
+Ordre de grandeur attendu : environ 1,2 Go à l'étape 0 et entre 350 et 450 Mo à la fin. pandas et pyarrow pèsent lourd à eux seuls. Si tu veux aller plus loin, essaie de remplacer pandas par polars ou pyarrow seul, et compare.
+
+
+Critères de réussite et livrables
+Le kata est terminé quand tu coches tout ceci :
+[ ] L'image finale tourne en utilisateur non-root et écrit son Parquet dans le volume monté.
+[ ] Un changement de code se reconstruit en moins de 5 secondes.
+[ ] Un test cassé fait échouer le build.
+[ ] Le job renvoie un code de sortie non nul en cas d'erreur.
+[ ] Aucun secret ni fichier .env dans l'image.
+[ ] Le tableau de mesures est rempli et recopié dans le README.
+[ ] Un ADR court (docs/adr/0001-image-docker-ingestion.md) explique tes choix : image slim plutôt qu'alpine, multi-stage, configuration par variables d'environnement.
+[ ] Un commit par étape, avec un message clair (feat(docker): build multi-stage avec tests).
+
+
+
+
+Placer un ADR a la fin
+(ARCHITECTURE DECISION RECORD, ADR)
+
+ex . 
+# ADR 0001 — Image Docker du job d'ingestion
+
+## Contexte
+Quel problème, quelles contraintes (taille, sécurité, temps de CI).
+
+## Options envisagées
+1. python:3.13 complet
+2. python:3.13-alpine
+3. python:3.13-slim en multi-stage
+
+## Décision
+Option retenue et pourquoi, chiffres à l'appui.
+
+## Conséquences
+Ce que ça facilite, ce que ça coûte, ce qu'il faudra revoir plus tard.
+
+- Étape 2 — L'ordre des couches pour le cache
+
+Remesure le rebuild après une modification de code : il doit passer de dizaines de secondes à 1-2 secondes.
+À comprendre : on copie d'abord ce qui change rarement (les dépendances), puis ce qui change souvent (le code). C'est le réflexe numéro un, et il fait gagner des minutes à chaque exécution de CI.
+
+FROM python:3.13-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY src/ ./src/
+CMD ["python", "src/ingest.py"]
+
+
+Trois changements par rapport à l'étape 1 :
+
+requirements.txt est copié seul, avant le code. La couche pip install ne dépend plus que de ce fichier.
+Seul src/ est copié ensuite, au lieu de tout le dossier. README, tests et pytest.ini ne servent pas à faire tourner le job. Les tests reviendront à l'étape 5, dans une étape de build séparée.
+--no-cache-dir empêche pip de garder dans l'image une copie des paquets téléchargés : l'image s'allège un peu.
+
+build et rebuild 
+
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape2 .  0.58s user 0.33s system 0% cpu 1:53.24 total
+
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape2 .  0.26s user 0.11s system 35% cpu 1.052 total
+
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape2 .  0.29s user 0.13s system 8% cpu 5.163 total
+
+Tes deux mesures montrent deux situations différentes :
+
+1 seconde, quand rien n'a changé. Docker trouve toutes les couches en cache et ne reconstruit rien.
+5 secondes, après une modification du code. Docker refait la couche COPY src/ et exporte l'image, mais il réutilise la couche pip install depuis le cache. C'est le vrai temps de rebuild, celui qui compte en développement et en CI.
+
+Ton oubli t'a fait découvrir une nuance utile : pour mesurer un gain, il faut reproduire exactement le scénario à mesurer. Le résultat reste spectaculaire : 346 s → 98 s → 5 s, soit un build environ 20 fois plus rapide qu'à l'étape 1, qui ne dépend plus de ta connexion.
+
+bash
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape2 --format '{{len .RootFS.Layers}}'
+
+etape2 433MB
+etape1 505MB
+etape0 1.74GB
+
+
+nombre de couches : 8
+docker image inspect enedis-ingest:etape2 --format '{{len .RootFS.Layers}}'
+
+Il ne manque pas : c'est volontaire. L'étape 6 du kata l'explique dans son paragraphe « À comprendre ».
+
+Un HEALTHCHECK sert à vérifier régulièrement qu'un service qui tourne en continu répond encore, par exemple une API, un serveur web ou une base de données. Si la vérification échoue plusieurs fois de suite, Docker marque le conteneur comme unhealthy, et l'orchestrateur peut le redémarrer.
+
+Ton job d'ingestion n'est pas un service, c'est un job batch : il démarre, travaille une minute, puis s'arrête. Rien ne tourne en continu qu'on pourrait interroger. Son état de santé, c'est son code de sortie :
+
+0 : le job a réussi ;
+autre chose (comme le sys.exit(1) de ton script quand il manque des lignes) : il a échoué.
+
+C'est ce code qu'Airflow ou Kubernetes lisent pour décider de relancer le job ou d'envoyer une alerte. L'étape 6 te fera d'ailleurs vérifier qu'une erreur renvoie bien un code non nul.
+
+Où tu utiliseras un vrai healthcheck : au kata 2. Avec docker compose, Postgres est un service qui tourne en continu. Tu lui ajouteras un healthcheck (pg_isready), et ton job d'ingestion attendra que Postgres soit prêt avant de démarrer, grâce à depends_on avec la condition service_healthy. Là, il aura toute son utilité.
+
+À noter aussi : Kubernetes ignore l'instruction HEALTHCHECK des Dockerfile. Il a ses propres sondes (livenessProbe, readinessProbe), que tu verras dans le kata Kubernetes.
+
+Savoir expliquer pourquoi une bonne pratique ne s'applique pas ici est exactement le genre de jugement qu'on attend en entretien. Ça mérite une ligne dans ton ADR.
+
+une couche de plus qu'à l'étape 1, et c'est voulu. Le code et les dépendances sont maintenant copiés en deux fois (COPY requirements.txt, puis COPY src/) au lieu d'un seul COPY .. C'est précisément cette séparation qui permet au cache de fonctionner.
+
+Plus de couches n'est donc pas forcément un défaut. Ce qui compte, c'est ce que chaque couche contient et à quelle fréquence elle change. Une bonne règle : ranger les couches de celle qui change le moins à celle qui change le plus. L'étape 2 en est l'illustration : une couche de plus, mais un rebuild 20 fois plus rapide.
+
+vulnerabilités pour l'etape 2
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --severity CRITICAL,HIGH enedis-ingest:etape2 2>/dev/null | grep "Total:"
+
+
+  La ligne de l'étape 2 est maintenant complète dans le tableau. Vulnérabilités : 0 critique / 62 hautes (56 système, 6 Python), exactement comme à l'étape 1.
+
+C'était attendu : l'image de base (python:3.13-slim) et les paquets Python sont les mêmes. Changer l'ordre des couches accélère le build sans rien changer à ce que l'image contient.
+
+Récapitulatif du kata à ce stade :
+
+Étape	                    Taille	    Rebuild	    Nb de couches	    Critiques / hautes
+0 — Naïf	                1 740 Mo	346 s	    10	                5 / 494
+1 — slim + .dockerignore	505 Mo	    98 s	    7	                0 / 62
+2 — Ordre des couches	    433 Mo	    5 s	        8	                0 / 62
+
+
+Pour faire baisser ce chiffre de 62, deux leviers viendront plus tard :
+
+Monter pyarrow de 18.1.0 à 23.0.1 dans requirements.txt corrigera une faille ; il faudra relancer les tests ensuite.
+L'étape 5 (multi-stage) permettra de retirer de l'image finale des outils comme pip et setuptools, qui portent une partie des failles Python.
+
+Les 56 failles système, elles, dépendent de Debian : on ne pourra les réduire qu'en reconstruisant sur une image de base plus récente, quand les correctifs seront publiés.
 

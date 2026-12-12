@@ -1,5 +1,6 @@
 FROM python:3.13-slim
-COPY . /app
 WORKDIR /app
-RUN pip install -r requirements.txt
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY src/ ./src/
 CMD ["python", "src/ingest.py"]
