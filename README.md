@@ -867,3 +867,22 @@ Je t'avais dit qu'ajouter ENV en haut invaliderait toutes les couches suivantes.
 2. La taille a baissé de 9 Mo alors que j'annonçais « rien ne bouge ».
 
 L'explication la plus probable : PYTHONDONTWRITEBYTECODE était déjà active pendant le pip install. Pip n'a donc pas généré les fichiers .pyc de pandas, numpy et pyarrow, qui pèsent quelques Mo. C'est un effet de bord, pas le but de cette variable, mais il est réel.
+
+verif
+
+❯ docker run --rm enedis-ingest:etape2 sh -c "find / -name '*.pyc' 2>/dev/null | wc -l"
+docker run --rm enedis-ingest:etape3 sh -c "find / -name '*.pyc' 2>/dev/null | wc -l"
+2536
+2054
+
+Les deux hypothèses sont confirmées.
+
+Les fichiers .pyc : l'image de l'étape 3 en contient 482 de moins. Ce sont ceux que pip aurait générés pour pandas, numpy, pyarrow et les autres paquets installés. Les 2 054 qui restent viennent de l'image de base : la bibliothèque standard de Python y est livrée déjà compilée, et PYTHONDONTWRITEBYTECODE n'y touche pas puisqu'elle ne joue qu'au moment de l'exécution.
+
+PYTHONUNBUFFERED : tu as vu l'effet de tes propres yeux. Sans la variable, Python garde les sorties en mémoire et les envoie d'un coup à la fin. Avec, chaque ligne part immédiatement. Dans Airflow ou Kubernetes, qui lisent les logs du conteneur en direct, c'est la différence entre suivre un job en temps réel et ne rien voir jusqu'à sa fin, ou jusqu'à son plantage
+
+3. Le rebuild reste à 2 secondes, avec un vrai changement de code : la ligne transferring context: 3.03kB montre que src/ avait bien changé. L'acquis de l'étape 2 est conservé.
+
+Une question sur le test PYTHONUNBUFFERED. Ta copie d'écran montre les deux séries de chiffres, mais pas leur rythme d'apparition. Avec l'étape 2, les cinq chiffres sont-ils arrivés d'un coup au bout de 5 secondes ? Et avec l'étape 3, un par seconde ? C'est cette différence qu'il fallait observer.
+
+- Etape 4
