@@ -227,4 +227,7 @@ docker run --rm enedis-ingest:etape0 du -sh /app/.venv /app/.git /app/data /app/
 608K    /app/data-docker
 
 
-- etape 1 Image de base et .dockerignore
+- Étape 1 — Image de base et .dockerignore
+• Remplace python:3.13 par python:3.13-slim dans le dockerfile.
+• Crée un .dockerignore : .git, .venv, __pycache__, data/, *.parquet, .env.
+À comprendre : l'image complète embarque des compilateurs et des outils inutiles en production. Le .dockerignore réduit le contexte envoyé au daemon et empêche de copier par erreur un .env ou des données dans l'image. Note aussi pourquoi tu n'as pas choisi alpine : les wheels de pandas et pyarrow ne sont pas prévues pour musl, donc compilation longue ou échec.
