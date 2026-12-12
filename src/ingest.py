@@ -71,5 +71,7 @@ def main() -> None:
     log.info("%s lignes écrites dans %s", len(df), target)
 # une ligne de commentaire
 # une ligne de commentaire
+# une ligne de commentaire
+# une ligne de commentaire
 if __name__ == "__main__":
     main()

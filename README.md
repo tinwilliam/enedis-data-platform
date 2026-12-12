@@ -973,3 +973,236 @@ Permission denied sur le touch : même si un attaquant prenait le contrôle du j
 L'ingestion complète fonctionne dans le dossier monté, sur ton Mac. Sur un serveur Linux, c'est là qu'il faudra faire attention à l'UID.
 Taille et vulnérabilités inchangées : on a modifié les droits, pas le contenu. La couche supplémentaire (9 au lieu de 8) correspond au RUN useradd, et elle ne pèse presque rien.
 
+Etape 5 : le build multi-stage avec tests.
+
+Le principe. Un Dockerfile multi-stage contient plusieurs FROM. La première étape (builder) installe tout, y compris pytest, et lance les tests. La seconde (runtime) repart d'une image propre et ne récupère que le strict nécessaire. Les outils de build et de test ne finissent jamais dans l'image de production, et si un test échoue, aucune image n'est produite.
+
+À comprendre : le multi-stage sépare ce qui sert à construire de ce qui sert à exécuter. Ici, il gagne surtout en propreté ; avec des dépendances à compiler (gcc, headers), le gain de taille devient énorme.
+
+
+
+- 1. le Dockerfile
+
+# ---------- Étape 1 : build et tests ----------
+FROM python:3.13-slim AS builder
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir pytest
+COPY pytest.ini .
+COPY src/ ./src/
+COPY tests/ ./tests/
+RUN pytest -q
+
+# ---------- Étape 2 : image d'exécution ----------
+FROM python:3.13-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /data && chown app:app /data
+COPY --from=builder /opt/venv /opt/venv
+WORKDIR /app
+COPY src/ ./src/
+USER app
+CMD ["python", "src/ingest.py"]
+
+
+Les points clés :
+
+Un environnement virtuel dans /opt/venv. Toutes les dépendances sont rangées dans un seul dossier, que la ligne COPY --from=builder transfère d'un bloc vers l'image finale. pytest est installé dans le builder mais après les dépendances : il reste en cache, et un changement de code ne relance que les tests.
+RUN pytest -q est le contrôle avant livraison. Si cette ligne échoue, Docker s'arrête : l'étape runtime n'est jamais construite.
+L'étape runtime reprend les acquis des étapes 3 et 4 (variables Python, utilisateur app, code appartenant à root), mais ne contient ni pytest, ni les tests, ni pytest.ini.
+
+
+2. Premier build, avec les logs complets
+
+time docker build --progress=plain -t enedis-ingest:etape5 .
+
+--progress=plain affiche la sortie de chaque commande : tu dois voir passer 2 passed. Ce premier build réinstallera les dépendances dans le venv, ce qui prendra une minute ou deux.
+
+3. Le test qui compte : casser un test
+
+Dans tests/test_ingest.py, remplace "mon-jeu" par "autre-chose" dans la première assertion, puis :
+
+docker build -t enedis-ingest:etape5-casse .
+
+Le build doit échouer sur RUN pytest -q, avec 1 failed. 
+Vérifie ensuite que l'image n'a pas été créée :
+
+docker images enedis-ingest --format "{{.Tag}}"
+etape5
+etape4
+etape3
+etape2
+etape1
+etape0
+etape5-casse ne doit pas apparaître. 
+
+Annule ta modification du test.
+
+- 4. Vérifier que l'image finale est propre
+
+# pytest ne doit pas être dans l'image finale
+docker run --rm enedis-ingest:etape5 python -c "import pytest"
+
+# /app ne doit contenir que src/
+docker run --rm enedis-ingest:etape5 ls -la /app
+
+# Le job fonctionne toujours
+docker run --rm \
+  -e DATASET_ID=consommation-electrique-par-secteur-dactivite-region \
+  -v "$(pwd)/data-etape4:/data" \
+  enedis-ingest:etape5
+
+  total 12
+drwxr-xr-x 1 root root 4096 Dec 12 12:16 .
+drwxr-xr-x 1 root root 4096 Dec 12 12:27 ..
+drwxr-xr-x 3 root root 4096 Dec 12 12:03 src
+INFO:ingest:Version 2026-10-13T12:26:40.858Z déjà ingérée : rien à faire
+
+
+5. Mesures
+
+Rebuild après une modification de code, taille, couches et scan Trivy. Prédiction prudente : la taille devrait rester proche de 424 Mo. Côté vulnérabilités, il ne faut probablement pas espérer de gain : pip est toujours présent dans l'image de base, et il porte une partie des failles Python.
+
+Envoie-moi tes résultats, y compris le message d'échec du build cassé.
+
+time docker build -t enedis-ingest:etape4 .
+
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape5 --format '{{len .RootFS.Layers}}'
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --severity CRITICAL,HIGH enedis-ingest:etape5 2>/dev/null | grep "Total:"
+
+resultats
+  What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape4 .  0.25s user 0.10s system 13% cpu 2.571 total
+etape4 448MB
+etape5 448MB
+etape3 424MB
+etape2 433MB
+etape1 505MB
+etape0 1.74GB
+8
+Total: 56 (HIGH: 56, CRITICAL: 0)
+Total: 6 (HIGH: 6, CRITICAL: 0)
+
+
+Le cœur de l'étape fonctionne : 2 passed au build normal, et avec le test cassé, le build s'arrête net sur RUN pytest -q avec 1 failed, 1 passed. Ta liste d'images le confirme : etape5-casse n'existe pas. Un test qui échoue empêche bien de produire une image.
+
+Mais tes résultats révèlent aussi une erreur dans le Dockerfile que je t'ai donné.
+
+Indice 1 : le test import pytest n'a rien affiché. Il aurait dû échouer avec ModuleNotFoundError. S'il est resté silencieux, c'est que l'import a réussi : pytest est présent dans l'image finale.
+
+Indice 2 : l'image pèse 448 Mo, contre 424 à l'étape 4, alors qu'elle était censée être plus propre.
+
+L'explication : dans le builder, j'ai installé pytest dans le même venv que les dépendances (/opt/venv). Puis la ligne COPY --from=builder /opt/venv a copié ce venv entier dans l'image finale, pytest compris. Le multi-stage n'a donc servi à rien pour pytest. C'est une erreur fréquente, et tu l'as détectée grâce à la vérification.
+
+correction du dockerfile : La correction : trois étapes au lieu de deux
+==>
+dockerfile
+
+# ---------- Étape 1 : dépendances de production ----------
+FROM python:3.13-slim AS deps
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# ---------- Étape 2 : tests (part de deps, ajoute pytest) ----------
+FROM deps AS test
+RUN pip install --no-cache-dir pytest
+COPY pytest.ini .
+COPY src/ ./src/
+COPY tests/ ./tests/
+RUN pytest -q && touch /tests-passed
+
+# ---------- Étape 3 : image d'exécution ----------
+FROM python:3.13-slim AS runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH"
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /data && chown app:app /data
+COPY --from=test /tests-passed /tmp/tests-passed
+COPY --from=deps /opt/venv /opt/venv
+WORKDIR /app
+COPY src/ ./src/
+USER app
+CMD ["python", "src/ingest.py"]
+
+Ce qui change :
+
+Le venv de production est construit dans deps et n'est jamais touché par pytest. L'étape test part d'une copie de deps et y ajoute pytest, mais c'est le venv de deps que l'image finale récupère.
+La ligne COPY --from=test /tests-passed force les tests. Docker est malin : il ne construit pas une étape dont l'image finale ne dépend pas. Sans cette ligne, l'étape test serait purement et simplement ignorée et les tests ne tourneraient jamais. Le fichier vide /tests-passed n'est créé que si pytest réussit, et l'image finale en a besoin : impossible donc de produire une image sans que les tests passent.
+
+Une autre remarque : tu as reconstruit sous le tag etape4. Ta commande de mesure était docker build -t enedis-ingest:etape4 .. Le tag etape4 pointe donc maintenant vers l'image de l'étape 5, d'où ses 448 Mo. Ce n'est pas grave : les mesures de l'étape 4 sont déjà dans le tableau, et le tag Git etape-4 permet de reconstruire l'image d'origine si besoin.
+
+
+À refaire avec le Dockerfile corrigé
+
+ # Build
+time docker build --progress=plain -t enedis-ingest:etape5 .
+
+# Vérification clé : doit maintenant échouer avec ModuleNotFoundError
+docker run --rm enedis-ingest:etape5 python -c "import pytest"
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build --progress=plain -t enedis-ingest:etape5 .  0.32s user 0.15s system 1% cpu 35.796 total
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import pytest
+ModuleNotFoundError: No module named 'pytest'
+
+# Rebuild après une ligne de commentaire dans src/ingest.py
+time docker build -t enedis-ingest:etape5 .
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape5 .  0.25s user 0.10s system 15% cpu 2.221 total
+
+# Mesures
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape5 --format '{{len .RootFS.Layers}}'
+etape5 435MB
+etape4 448MB
+etape3 424MB
+etape2 433MB
+etape1 505MB
+etape0 1.74GB
+9
+
+ModuleNotFoundError: No module named 'pytest' : cette fois, pytest n'est plus dans l'image finale. La correction fonctionne.
+13 Mo de moins qu'avec la version boguée (435 contre 448) : c'est le poids de pytest et de ses dépendances.
+11 Mo de plus qu'à l'étape 4 (435 contre 424) : c'est le pip que contient le venv, en plus de celui de l'image de base. On pourrait s'en débarrasser en créant le venv sans pip (python -m venv --without-pip), puis en installant les paquets avec le pip de l'image de base (pip --python /opt/venv/bin/python install ...). C'est un bon bonus si tu veux aller plus loin.
+Le rebuild reste à 2 secondes, tests compris. Un changement de code relance pytest à chaque build, mais les tests ne prennent qu'une fraction de seconde. Tu as maintenant un contrôle avant livraison qui ne coûte presque rien.
+
+
+Il reste deux vérifications à refaire avec le Dockerfile corrigé :
+
+Le build cassé : remplace de nouveau "mon-jeu" par "autre-chose" dans le test, lance docker build -t enedis-ingest:etape5-casse ., et vérifie qu'il échoue toujours. Sans ce contrôle, rien ne prouve que la ligne COPY --from=test force bien les tests. Annule ensuite la modification.
+Le scan Trivy sur enedis-ingest:etape5, pour la dernière colonne. Le scan d'avant portait sur l'image boguée, il ne compte pas.
+
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --severity CRITICAL,HIGH enedis-ingest:etape5 2>/dev/null | grep "Total:"
+
+
+Le build cassé échoue toujours, cette fois sur pytest -q && touch /tests-passed. La ligne COPY --from=test force bien l'exécution des tests : impossible de produire une image si un test échoue.
+Les vulnérabilités restent à 0 critique / 62 hautes. Comme prévu, le multi-stage n'a rien changé de ce côté : les 6 failles Python viennent surtout de pip, présent dans l'image de base, et de pyarrow 18.1.0.
+
+L'étape 5 est la seule où la taille augmente un peu. Ce n'est pas un problème : elle apporte une garantie (aucune image sans tests réussis) qui vaut bien 11 Mo. C'est un compromis typique à expliquer dans l'ADR.
+
