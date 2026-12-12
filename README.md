@@ -885,4 +885,91 @@ PYTHONUNBUFFERED : tu as vu l'effet de tes propres yeux. Sans la variable, Pytho
 
 Une question sur le test PYTHONUNBUFFERED. Ta copie d'écran montre les deux séries de chiffres, mais pas leur rythme d'apparition. Avec l'étape 2, les cinq chiffres sont-ils arrivés d'un coup au bout de 5 secondes ? Et avec l'étape 3, un par seconde ? C'est cette différence qu'il fallait observer.
 
-- Etape 4
+- Etape 4 - utilisateur non-root
+
+
+docker file
+
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+RUN useradd --create-home --uid 1000 app \
+    && mkdir -p /data && chown app:app /data
+COPY src/ ./src/
+USER app
+CMD ["python", "src/ingest.py"]
+
+
+Pourquoi c'est important. Par défaut, ton job tourne en root dans le conteneur. Si quelqu'un exploitait une faille (dans pyarrow ou urllib3, par exemple), il aurait les pleins pouvoirs dans le conteneur, avec un point d'appui pour tenter d'atteindre la machine hôte. Beaucoup de clusters Kubernetes en entreprise refusent purement et simplement les conteneurs root. Vérifie d'abord la situation actuelle :
+
+Vérifie avec docker run --rm enedis-ingest:etape4 whoami.  --> réponse : root
+À comprendre : par défaut, le processus tourne en root dans le conteneur. En cas de faille, c'est une porte d'entrée vers l'hôte. Beaucoup de clusters Kubernetes en entreprise refusent purement et simplement les conteneurs root. Observe aussi ce qui se passe avec les droits du volume monté : c'est un piège classique.
+
+
+Deux choix sont à remarquer :
+
+La création de l'utilisateur vient après pip install. Tu appliques la leçon de l'étape 2 : en ajoutant cette couche après l'installation, tu ne touches pas au cache de pip install. Ton premier build devrait donc prendre quelques secondes, et non une minute et demie. Vérifie que pip install apparaît bien en CACHED.
+Le code reste la propriété de root. L'utilisateur app peut lire et exécuter src/, mais pas le modifier. Seul /data lui appartient, car c'est le seul endroit où il a besoin d'écrire. C'est le principe du moindre privilège : chaque composant reçoit exactement les droits dont il a besoin, pas plus.
+
+
+Build et verifications
+bash
+
+time docker build -t enedis-ingest:etape4 .
+
+# Qui fait tourner le job ?
+docker run --rm enedis-ingest:etape4 whoami
+
+# L'utilisateur app peut-il modifier le code ? (il ne doit pas pouvoir)
+docker run --rm enedis-ingest:etape4 touch /app/src/pirate.py
+
+resultat :
+What's next:
+    View a summary of image vulnerabilities and recommendations → docker scout quickview 
+docker build -t enedis-ingest:etape4 .  0.27s user 0.13s system 12% cpu 3.130 total
+app
+touch: cannot touch '/app/src/pirate.py': Permission denied
+
+
+3. Le piège classique : écrire dans un dossier monté
+
+Lance une vraie ingestion dans un dossier neuf :
+
+docker run --rm \
+  -e DATASET_ID=consommation-electrique-par-secteur-dactivite-region \
+  -v "$(pwd)/data-etape4:/data" \
+  enedis-ingest:etape4
+
+  Sur ton Mac, ça devrait fonctionner : Docker Desktop traduit automatiquement les droits entre ton utilisateur macOS et le conteneur. Mais sur un serveur Linux (un runner de CI, une instance EC2), le même docker run peut échouer avec une PermissionError. Le dossier monté y appartient à l'utilisateur de l'hôte, avec un autre identifiant numérique (UID) que l'utilisateur app du conteneur (1000). C'est pour ça qu'on fixe explicitement l'UID avec --uid 1000 : il est prévisible, et on peut aligner l'hôte dessus. Retiens-le pour la semaine AWS.
+
+Pense à ajouter data-etape4/ à ton .gitignore.
+
+4. Mesures
+
+Rebuild (une ligne de commentaire dans src/ingest.py), taille et couches, comme d'habitude. Prédiction prudente cette fois : taille quasi identique, une couche de plus, rebuild de quelques secondes.
+
+# rebuild, taille nombre de couches et vulnerabilites
+time docker build -t enedis-ingest:etape4 .
+
+docker images enedis-ingest --format "{{.Tag}} {{.Size}}"
+docker image inspect enedis-ingest:etape4 --format '{{len .RootFS.Layers}}'
+
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v trivy-cache:/root/.cache/ \
+  aquasec/trivy:latest image --severity CRITICAL,HIGH enedis-ingest:etape4 2>/dev/null | grep "Total:"
+
+424 Mo, 3 s de rebuild, 9 couches, 0 critique / 62 hautes, utilisateur app.
+
+Ce que tes résultats montrent :
+
+Le premier build a pris 3 secondes, au lieu d'une minute et demie à l'étape 3. En plaçant la création de l'utilisateur après pip install, tu as gardé le cache intact. Tu as appliqué la leçon de l'étape 2 sans même y penser.
+whoami répond app : le job ne tourne plus en root.
+Permission denied sur le touch : même si un attaquant prenait le contrôle du job, il ne pourrait pas modifier le code. Seul /data lui est accessible en écriture.
+L'ingestion complète fonctionne dans le dossier monté, sur ton Mac. Sur un serveur Linux, c'est là qu'il faudra faire attention à l'UID.
+Taille et vulnérabilités inchangées : on a modifié les droits, pas le contenu. La couche supplémentaire (9 au lieu de 8) correspond au RUN useradd, et elle ne pèse presque rien.
+

@@ -69,7 +69,7 @@ def main() -> None:
     df.to_parquet(tmp, index=False)
     tmp.rename(target)   # écriture atomique : jamais de fichier à moitié écrit
     log.info("%s lignes écrites dans %s", len(df), target)
-
+# une ligne de commentaire
 # une ligne de commentaire
 if __name__ == "__main__":
     main()
