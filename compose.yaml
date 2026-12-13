@@ -43,9 +43,11 @@ services:
     volumes:
       - bronze:/data:ro
     depends_on:
+      ingest:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
-
+        
   dbt:
     build:
       context: ./transform
