@@ -1,15 +1,48 @@
 version: 2
 
 models:
+  # ---------- Dimensions : une ligne par membre, clé unique ----------
+  - name: dim_annee
+    columns:
+      - name: annee
+        tests: [unique, not_null]
+
+  - name: dim_region
+    columns:
+      - name: code_region
+        tests: [unique, not_null]
+
+  - name: dim_categorie
+    columns:
+      - name: code_categorie
+        tests: [unique, not_null]
+
+  - name: dim_secteur
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [grand_secteur, code_naf]
+    columns:
+      - name: secteur_id
+        tests: [unique, not_null]
+      - name: grand_secteur
+        tests: [not_null]
+
+  # ---------- Faits : grain unique, chaque clé pointe vers sa dimension ----------
   - name: fct_consommation
     description: Consommation électrique annuelle du réseau Enedis. Attention à la rupture de 2018 (constat 12).
     tests:
-      - dbt_utils.unique_combination_of_columns:                      # constat 7
+      - dbt_utils.unique_combination_of_columns:                      # constat 7 : le grain
           arguments:
-            combination_of_columns: [annee, code_region, categorie, grand_secteur, code_naf]
+            combination_of_columns: [annee, code_region, code_categorie, secteur_id]
     columns:
       - name: annee
-        tests: [not_null]
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_annee')
+                field: annee
       - name: code_region
         tests:
           - not_null
@@ -17,25 +50,48 @@ models:
               arguments:
                 to: ref('dim_region')
                 field: code_region
-      - name: categorie
+      - name: code_categorie
         tests:
-          - accepted_values:
+          - not_null
+          - relationships:                                            # remplace accepted_values : la liste vit dans le seed
               arguments:
-                values: ['RES', 'PRO', 'ENT']
-      - name: grand_secteur
-        tests: [not_null]
+                to: ref('dim_categorie')
+                field: code_categorie
+      - name: secteur_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_secteur')
+                field: secteur_id
       - name: nb_sites
         tests: [not_null]
       - name: conso_totale_mwh
         tests: [not_null]
 
-  - name: dim_region
-    columns:
-      - name: code_region
-        tests: [unique, not_null]
-
   - name: fct_thermosensibilite_residentielle
+    description: Thermosensibilité des sites résidentiels, au grain année × région (constat 5).
     tests:
-      - dbt_utils.unique_combination_of_columns:                      # constat 5
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [annee, code_region]
+    columns:
+      - name: annee
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_annee')
+                field: annee
+      - name: code_region
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_region')
+                field: code_region
+
+  # ---------- Agrégat ----------
+  - name: agg_conso_region_annee
+    tests:
+      - dbt_utils.unique_combination_of_columns:
           arguments:
             combination_of_columns: [annee, code_region]
