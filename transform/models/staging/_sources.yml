@@ -1,0 +1,13 @@
+version: 2
+
+sources:
+  - name: raw
+    description: Copie brute du bronze chargée par le service load (toutes les versions publiées).
+    tables:
+      - name: consommation_region
+        description: Consommation électrique annuelle par catégorie, secteur et région (open data Enedis).
+        columns:                                                     # constat 18
+          - name: conso_totale_corrigee_de_l_alea_climatique_usages_thermosensibl
+            description: "Nom tronqué par Postgres (63 caractères). Origine : conso_totale_corrigee_de_l_alea_climatique_usages_thermosensibles_mwh."
+          - name: conso_moyenne_corrigee_de_l_alea_climatique_usages_thermosensib
+            description: "Nom tronqué par Postgres (63 caractères). Origine : conso_moyenne_corrigee_de_l_alea_climatique_usages_thermosensibles_mwh."

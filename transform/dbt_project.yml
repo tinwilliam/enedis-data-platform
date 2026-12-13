@@ -1,0 +1,19 @@
+name: enedis
+version: "1.0.0"
+profile: enedis
+
+model-paths: ["models"]
+test-paths: ["tests"]
+
+vars:
+  nb_regions: 12            # constat 11 : 12 régions métropolitaines desservies par Enedis
+  annee_rupture: 2018       # constat 12 : ventilation des petits professionnels par secteur
+
+models:
+  enedis:
+    staging:
+      +schema: staging
+      +materialized: view
+    marts:
+      +schema: marts
+      +materialized: table

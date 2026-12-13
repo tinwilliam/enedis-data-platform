@@ -1,0 +1,8 @@
+target/
+logs/
+dbt_packages/
+.user.yml
+.venv/
+.DS_Store
+.dockerignore
+Dockerfile

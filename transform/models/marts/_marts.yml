@@ -1,0 +1,41 @@
+version: 2
+
+models:
+  - name: fct_consommation
+    description: Consommation électrique annuelle du réseau Enedis. Attention à la rupture de 2018 (constat 12).
+    tests:
+      - dbt_utils.unique_combination_of_columns:                      # constat 7
+          arguments:
+            combination_of_columns: [annee, code_region, categorie, grand_secteur, code_naf]
+    columns:
+      - name: annee
+        tests: [not_null]
+      - name: code_region
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_region')
+                field: code_region
+      - name: categorie
+        tests:
+          - accepted_values:
+              arguments:
+                values: ['RES', 'PRO', 'ENT']
+      - name: grand_secteur
+        tests: [not_null]
+      - name: nb_sites
+        tests: [not_null]
+      - name: conso_totale_mwh
+        tests: [not_null]
+
+  - name: dim_region
+    columns:
+      - name: code_region
+        tests: [unique, not_null]
+
+  - name: fct_thermosensibilite_residentielle
+    tests:
+      - dbt_utils.unique_combination_of_columns:                      # constat 5
+          arguments:
+            combination_of_columns: [annee, code_region]
