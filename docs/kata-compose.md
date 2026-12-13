@@ -2,7 +2,7 @@
 
 Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble avec docker compose, jusqu'à lancer toute la plateforme (ingestion, chargement, transformation, supervision) en une seule commande. Chaque étape correspond à un tag Git (`k2-etape-0`, `k2-etape-1`…).
 
-État : étapes 0 à 4 terminées, étape 5 à venir.
+État : **terminé** (étapes 0 à 5, plus le bonus 3b).
 
 ## Sommaire
 
@@ -14,8 +14,9 @@ Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble av
 - [Étape 3 — dbt : couche silver et tests de qualité](#étape-3--dbt--couche-silver-et-tests-de-qualité)
 - [Étape 3b — Modélisation dimensionnelle : le schéma en étoile](#étape-3b--modélisation-dimensionnelle--le-schéma-en-étoile)
 - [Étape 4 — Observabilité : Prometheus et Grafana](#étape-4--observabilité--prometheus-et-grafana)
+- [Étape 5 — Une seule commande : Makefile, clone neuf, ADR 0002](#étape-5--une-seule-commande--makefile-clone-neuf-adr-0002)
 - [Explorer la plateforme](#explorer-la-plateforme)
-- [Étapes suivantes](#étapes-suivantes)
+- [Bilan du kata 2](#bilan-du-kata-2)
 - [Pièges rencontrés](#pièges-rencontrés)
 
 ## Organisation du travail
@@ -567,6 +568,81 @@ docker compose start postgres        # retour à OK, pg_up à 1
 - **Une supervision dont on n'a jamais vu l'alerte se déclencher n'est pas une supervision testée.**
 - **Savoir expliquer chaque chiffre** : les connexions ouvertes passent de 3 à 1 après la panne (seul l'exporter se reconnecte tout seul), puis remontent quand le client SQL de VS Code se reconnecte.
 
+## Étape 5 — Une seule commande : Makefile, clone neuf, ADR 0002
+
+**But :** n'importe qui clone le dépôt, recopie `.env.example` en `.env`, tape une commande, et obtient toute la plateforme. C'est le test ultime de reproductibilité.
+
+**1. La chaîne complète des jobs.** Dernier maillon ajouté dans `compose.yaml`, dans le service `load` :
+
+```yaml
+    depends_on:
+      ingest:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+```
+
+```text
+postgres (healthy) ─┐
+ingest (code 0) ────┴──▶ load (code 0) ──▶ dbt
+```
+
+`docker compose run --rm dbt` déclenche désormais toute la chaîne, qui s'arrête au premier échec.
+
+**2. Le Makefile**, à la racine :
+
+| Commande | Effet |
+| --- | --- |
+| `make` | tout : `build`, `up`, `pipeline`, `status` |
+| `make build` | construit les images (tests unitaires compris), avec le commit courant dans les labels |
+| `make up` | démarre la base et la supervision, et attend qu'elles soient prêtes (`--wait`) |
+| `make pipeline` | lance `ingest → load → dbt` |
+| `make status` | état des conteneurs et adresses des outils |
+| `make docs` | documentation dbt et graphe de lignage sur http://localhost:8080 |
+| `make logs` | suit les logs de tous les services |
+| `make down` | arrête et supprime les conteneurs, **conserve** les données |
+| `make clean` | supprime aussi les volumes, après confirmation |
+| `make help` | liste les commandes |
+
+Toutes les cibles vérifient d'abord que `.env` existe, avec un message clair sinon. `make status` remplace `0.0.0.0` par `localhost` dans les adresses : `0.0.0.0` veut dire « toutes les interfaces » pour Docker, ce n'est pas une adresse à ouvrir dans un navigateur.
+
+**3. L'ADR 0002** (`docs/adr/0002-stack-compose.md`) justifie les choix de la stack : compose comme orchestrateur local, un service par responsabilité enchaînés par leurs codes de sortie, architecture médaillon, images construites et versions épinglées, supervision en modèle pull, secrets dans `.env`. Il assume aussi les limites (pas d'ordonnancement, secrets en clair, jobs non supervisés) et les évolutions prévues.
+
+**Vérifications :**
+
+```bash
+# Dans le dépôt : chaîne idempotente
+make
+docker compose logs ingest load
+#  ingest : Version … déjà ingérée : rien à faire
+#  load   : Version … déjà chargée (9168 lignes) : rien à faire
+
+# Le test du clone neuf : projet et volumes séparés
+make down
+cd /tmp && git clone <url-du-dépôt> enedis-clone && cd enedis-clone
+cp .env.example .env
+echo "COMPOSE_PROJECT_NAME=enedis-clone" >> .env
+make
+
+# Ménage du clone
+make clean                                   # répondre « o »
+cd ~ && rm -rf /tmp/enedis-clone
+```
+
+`COMPOSE_PROJECT_NAME` prend le pas sur le `name:` du fichier compose : le clone crée ses propres conteneurs et volumes (`enedis-clone_…`), sans toucher à ceux de la plateforme (`enedis_…`).
+
+| Vérification | Résultat |
+| --- | --- |
+| `make` dans le dépôt | chaîne complète, `ingest` et `load` « rien à faire », dbt `PASS=40` |
+| `make` dans un clone neuf | images construites, ingestion réelle depuis l'API, 40 tests réussis, Grafana accessible |
+| Premier essai du clone | échec révélateur : `.env.example` sans retour à la ligne final (voir les pièges), corrigé dans le dépôt |
+
+**À retenir :**
+
+- **Le test du clone neuf trouve ce que le poste du développeur cache** : dans le dépôt, tout fonctionnait parce que le `.env` avait été écrit à la main.
+- **Un nom de projet compose isole tout** : conteneurs, réseau et volumes sont préfixés par lui. C'est aussi par lui qu'on retrouve une stack dont le dossier a disparu (`docker compose -p <projet> down`).
+- **Le Makefile est la documentation exécutable** : les commandes du README et celles qu'on lance sont les mêmes.
+
 ## Explorer la plateforme
 
 | Outil | Adresse | Disponible |
@@ -601,11 +677,29 @@ group by a.annee, c.libelle_categorie
 order by a.annee, c.libelle_categorie;
 ```
 
-## Étapes suivantes
+## Bilan du kata 2
 
-| Étape | Contenu |
-| --- | --- |
-| 5 | Une seule commande : enchaînement des jobs, Makefile, test depuis un clone neuf, ADR 0002 |
+**Le résultat :** une plateforme de données complète, lancée par `make` depuis un clone neuf.
+
+```text
+API Enedis ─▶ ingest ─▶ bronze (Parquet) ─▶ load ─▶ raw ─▶ dbt ─▶ silver ─▶ gold (étoile)
+                                                    │
+                       postgres-exporter ─▶ Prometheus ─▶ Grafana
+```
+
+| Étape | Tag | Apport |
+| --- | --- | --- |
+| 0 | `k2-etape-0` | Postgres : volume, secrets hors du code, healthcheck |
+| 1 | `k2-etape-1` | le job d'ingestion du kata 1 dans compose, volume nommé |
+| 2 | `k2-etape-2` | chargement idempotent bronze → `raw`, échec propre ; constat 18 (noms tronqués) |
+| 3 | `k2-etape-3` | dbt : silver et 20 tests issus des constats ; image dbt construite par le projet |
+| 3b | `k2-etape-3b` | modélisation dimensionnelle : couches silver / gold, schéma en étoile, 40 tests |
+| 4 | `k2-etape-4` | supervision provisionnée par fichiers, test de panne |
+| 5 | `k2-etape-5` | Makefile, chaîne complète, test du clone neuf, ADR 0002 |
+
+**Compétences travaillées :** docker compose (dépendances conditionnelles, volumes, réseaux, projets), conception de jobs idempotents, dbt (sources, modèles, seeds, tests génériques et singuliers, documentation), modélisation dimensionnelle (grain, clés de substitution, mesures additives, dimensions conformes), architecture médaillon, observabilité (Prometheus, exporters, Grafana provisionné), reproductibilité et documentation des décisions (ADR).
+
+**Pour aller plus loin :** les évolutions listées dans l'ADR 0002 (secrets compose, orchestrateur, Pushgateway pour les jobs), puis le kata 3 (CI/CD avec GitHub Actions) et le passage sur AWS.
 
 ## Pièges rencontrés
 
@@ -625,3 +719,7 @@ order by a.annee, c.libelle_categorie;
 | `http://localhost:9187/metrics` ne répond pas | Le port de l'exporter n'est pas publié (`9187/tcp` sans `0.0.0.0:…->` dans `docker compose ps`) | Passer par un autre conteneur : `docker compose exec prometheus wget -qO- http://postgres-exporter:9187/metrics` |
 | Le test de panne ne montre rien | `docker compose stop` sans nom de service arrête toute la stack, supervision comprise | `docker compose stop postgres` |
 | Nouveau mot de passe Grafana ignoré | `GF_SECURITY_ADMIN_PASSWORD` n'est lu qu'au premier démarrage, puis stocké dans le volume `grafana-data` | Le changer dans l'interface, ou recréer le volume |
+| `invalid hostPort: 3000COMPOSE_PROJECT_NAME=…` dans le clone | `.env.example` sans retour à la ligne final : la variable ajoutée par `echo >>` s'est collée à la dernière ligne | Retour à la ligne final dans `.env.example` ; réglage VS Code « Files: Insert Final Newline » |
+| Adresses en `http://0.0.0.0:3000` dans `make status` | `docker compose port` renvoie l'adresse d'écoute, pas une adresse à ouvrir ; les navigateurs récents la bloquent | `sed 's/0.0.0.0/localhost/'` dans le Makefile |
+| Dossier du clone introuvable, mais sa stack tourne encore | `/tmp` peut être vidé par macOS ; les conteneurs, eux, vivent dans Docker | `docker compose -p enedis-clone down`, puis `docker volume rm` des volumes `enedis-clone_…` |
+| `depends_on` en double dans `grafana` | Bloc collé à la fin du fichier au lieu de remplacer celui de `load` | Relire `docker compose config` ; une ligne vide entre services |

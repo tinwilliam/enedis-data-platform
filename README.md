@@ -16,11 +16,11 @@ Construction pas à pas d'une plateforme de données complète sur les données 
 | Brique | Contenu | État |
 | --- | --- | --- |
 | **Kata 1 — Ingestion** | Job Python idempotent (API Enedis → Parquet), image Docker optimisée en 7 étapes, exploration du bronze | Terminé |
-| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt, Prometheus et Grafana | En cours (étapes 0 à 4 sur 5) |
+| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt (silver et gold en étoile), Prometheus et Grafana, lancée par `make` | Terminé |
 | Kata 3 — CI/CD | GitHub Actions : tests, build, scan des vulnérabilités, publication des images | À venir |
 | Cloud | Bronze sur S3, infrastructure en Terraform, Glue et Athena | À venir |
 
-## Architecture cible du kata 2
+## Architecture du kata 2
 
 ```text
                  JOBS BATCH (démarrent, travaillent, s'arrêtent)
@@ -48,23 +48,17 @@ Principes retenus :
 
 ## Démarrage rapide
 
-Prérequis : Docker Desktop et Git.
+Prérequis : Docker Desktop, Git et `make` (fourni avec les outils de ligne de commande Xcode sur macOS).
 
 ```bash
 git clone <url-du-dépôt> && cd enedis-data-platform
-cp .env.example .env               # puis choisis un mot de passe dans .env
-
-docker compose up -d postgres      # base de données, en arrière-plan
-docker compose ps                  # attendre « healthy »
-
-docker compose run --rm ingest     # récupère les données Enedis dans le volume bronze
-docker compose run --rm load       # copie la dernière version du bronze dans Postgres (schéma raw)
-docker compose run --rm dbt        # construit les couches silver et gold, et lance les 40 tests
-
-docker compose up -d postgres-exporter prometheus grafana   # supervision
+cp .env.example .env               # puis choisis tes mots de passe dans .env
+make                               # images, services, puis ingest → load → dbt
 ```
 
-Les deux jobs sont idempotents : relancer `ingest` ne télécharge rien tant qu'Enedis n'a pas publié de nouvelle version, et relancer `load` ne recharge pas une version déjà présente dans Postgres. `dbt` attend que `load` ait réussi avant de démarrer.
+`make` construit les images (leurs tests unitaires tournent pendant le build), démarre Postgres et la supervision, lance la chaîne `ingest → load → dbt`, puis affiche l'état des services et leurs adresses. La chaîne s'arrête au premier job en échec. `make help` liste les autres commandes (`make docs`, `make logs`, `make down`, `make clean`…).
+
+Les jobs sont idempotents : relancer `make` ne télécharge rien tant qu'Enedis n'a pas publié de nouvelle version, et ne recharge pas une version déjà présente dans Postgres.
 
 ### Les couches silver et gold (dbt)
 
@@ -119,6 +113,7 @@ Depuis la machine hôte (client SQL, notebook), Postgres est joignable sur `loca
 ```text
 enedis-data-platform/
 ├── compose.yaml              # la stack : postgres, ingest, load, dbt, exporter, Prometheus, Grafana
+├── Makefile                  # make, make help : toutes les commandes du quotidien
 ├── .env.example              # variables à recopier dans .env
 ├── ingestion/                # kata 1 : job d'ingestion, Dockerfile, tests, notebook d'exploration
 │   ├── README.md
@@ -127,7 +122,8 @@ enedis-data-platform/
 ├── transform/                # kata 2 : projet dbt (silver, gold en étoile, tests de qualité) et son image
 ├── observability/            # kata 2 : configuration Prometheus et Grafana (provisioning, tableau de bord)
 └── docs/
-    └── kata-compose.md       # journal du kata 2
+    ├── kata-compose.md       # journal du kata 2
+    └── adr/0002-stack-compose.md   # choix d'architecture de la stack
 ```
 
 ## Documentation
@@ -135,4 +131,5 @@ enedis-data-platform/
 - [`ingestion/README.md`](ingestion/README.md) : le job d'ingestion, ses résultats et l'exploration du bronze.
 - [`ingestion/docs/kata-dockerfile.md`](ingestion/docs/kata-dockerfile.md) : journal du kata 1, de 1 740 Mo à 449 Mo.
 - [`ingestion/docs/adr/0001-image-docker-ingestion.md`](ingestion/docs/adr/0001-image-docker-ingestion.md) : choix de l'image Docker.
-- [`docs/kata-compose.md`](docs/kata-compose.md) : journal du kata 2, en cours.
+- [`docs/kata-compose.md`](docs/kata-compose.md) : journal du kata 2, étape par étape, avec les pièges rencontrés.
+- [`docs/adr/0002-stack-compose.md`](docs/adr/0002-stack-compose.md) : choix d'architecture de la plateforme et leurs limites.
