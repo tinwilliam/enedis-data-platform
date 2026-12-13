@@ -14,7 +14,7 @@ Construction pas à pas d'une plateforme de données complète sur les données 
 | Brique | Contenu | État |
 | --- | --- | --- |
 | **Kata 1 — Ingestion** | Job Python idempotent (API Enedis → Parquet), image Docker optimisée en 7 étapes, exploration du bronze | Terminé |
-| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt, Prometheus et Grafana | En cours (étapes 0 à 3 sur 5) |
+| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt, Prometheus et Grafana | En cours (étapes 0 à 3b sur 5) |
 | Kata 3 — CI/CD | GitHub Actions : tests, build, scan des vulnérabilités, publication des images | À venir |
 | Cloud | Bronze sur S3, infrastructure en Terraform, Glue et Athena | À venir |
 
@@ -29,7 +29,7 @@ Construction pas à pas d'une plateforme de données complète sur les données 
                  [ load ] ──▶ Postgres, schéma raw (historique des versions)   ✅ étape 2
                      │ réussite
                      ▼
-                 [ dbt ] ──▶ Postgres, couche silver + tests de qualité        ✅ étape 3
+                 [ dbt ] ──▶ Postgres : silver (nettoyage) puis gold (étoile)   ✅ étapes 3 et 3b
 
                  SERVICES PERMANENTS (tournent en continu, avec healthcheck)
 
@@ -57,14 +57,32 @@ docker compose ps                  # attendre « healthy »
 
 docker compose run --rm ingest     # récupère les données Enedis dans le volume bronze
 docker compose run --rm load       # copie la dernière version du bronze dans Postgres (schéma raw)
-docker compose run --rm dbt        # construit la couche silver et lance les 20 tests de qualité
+docker compose run --rm dbt        # construit les couches silver et gold, et lance les 40 tests
 ```
 
 Les deux jobs sont idempotents : relancer `ingest` ne télécharge rien tant qu'Enedis n'a pas publié de nouvelle version, et relancer `load` ne recharge pas une version déjà présente dans Postgres. `dbt` attend que `load` ait réussi avant de démarrer.
 
-### La couche silver (dbt)
+### Les couches silver et gold (dbt)
 
-Le projet `transform/` lit la dernière version de `raw` et construit trois tables dans le schéma `marts` : `fct_consommation`, `dim_region` et `fct_thermosensibilite_residentielle`. Ses 20 tests traduisent les constats de l'exploration du bronze (clé unique, 12 régions chaque année, cohérence total = sites × moyenne, rupture de 2018…) : sur les données réelles, tous passent. Si une future publication d'Enedis en casse un, `dbt` s'arrête avec le code 1 et la donnée fausse ne se propage pas.
+Le projet `transform/` suit l'architecture médaillon :
+
+| Couche | Où | Contenu |
+| --- | --- | --- |
+| Bronze | volume `bronze` (Parquet), schéma `raw` | copie fidèle de l'API, toutes les versions |
+| Silver | schéma `silver` | dernière version, colonnes typées et renommées, référentiel des catégories |
+| Gold | schéma `gold` | modèle en étoile et agrégat, prêts pour l'analyse |
+
+```text
+                         dim_categorie
+                               │
+   dim_annee ───────── fct_consommation ───────── dim_region
+                               │
+                          dim_secteur
+```
+
+La table de faits a pour grain une ligne par année × région × catégorie × secteur ; une seconde table de faits (thermosensibilité résidentielle) partage les dimensions année et région, et `agg_conso_region_annee` fournit un agrégat prêt pour un tableau de bord.
+
+Les 40 tests vérifient deux choses : en silver, les constats de l'exploration du bronze (12 régions chaque année, total = sites × moyenne, rupture de 2018…) ; en gold, l'intégrité de l'étoile (clés uniques, chaque clé de fait présente dans sa dimension, agrégat égal aux faits). Sur les données réelles, tous passent. Si une future publication d'Enedis en casse un, `dbt` s'arrête avec le code 1 et la donnée fausse ne se propage pas.
 
 ### Configuration (`.env`)
 
@@ -88,7 +106,7 @@ enedis-data-platform/
 │   ├── README.md
 │   └── docs/                 # journal du kata 1 et ADR 0001
 ├── load/                     # kata 2 : job de chargement bronze → Postgres, Dockerfile, tests
-├── transform/                # kata 2 : projet dbt (staging, marts, tests de qualité) et son image
+├── transform/                # kata 2 : projet dbt (silver, gold en étoile, tests de qualité) et son image
 └── docs/
     └── kata-compose.md       # journal du kata 2
 ```

@@ -2,7 +2,7 @@
 
 Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble avec docker compose, jusqu'à lancer toute la plateforme (ingestion, chargement, transformation, supervision) en une seule commande. Chaque étape correspond à un tag Git (`k2-etape-0`, `k2-etape-1`…).
 
-État : étapes 0 à 3 terminées, étapes 4 et 5 à venir.
+État : étapes 0 à 3b terminées, étapes 4 et 5 à venir.
 
 ## Sommaire
 
@@ -12,6 +12,7 @@ Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble av
 - [Étape 1 — Le job d'ingestion dans compose](#étape-1--le-job-dingestion-dans-compose)
 - [Étape 2 — Le chargement du bronze dans Postgres](#étape-2--le-chargement-du-bronze-dans-postgres)
 - [Étape 3 — dbt : couche silver et tests de qualité](#étape-3--dbt--couche-silver-et-tests-de-qualité)
+- [Étape 3b — Modélisation dimensionnelle : le schéma en étoile](#étape-3b--modélisation-dimensionnelle--le-schéma-en-étoile)
 - [Étapes suivantes](#étapes-suivantes)
 - [Pièges rencontrés](#pièges-rencontrés)
 
@@ -349,6 +350,93 @@ Sur les vraies données Enedis : **20 tests sur 20 réussis** (3 tables, 1 vue, 
 - **Chaque test cite son constat** : le lien entre exploration et production est explicite.
 - **Image construite plutôt que téléchargée** quand l'image officielle n'est plus maintenue : on garde la main sur les versions, au prix d'un premier build plus long.
 - **`--progress=plain`** affiche la sortie de chaque `RUN` : sans lui, BuildKit peut masquer le message d'erreur.
+
+## Étape 3b — Modélisation dimensionnelle : le schéma en étoile
+
+**But :** clarifier les couches de l'architecture médaillon et transformer les marts en un vrai modèle en étoile, prêt pour l'usage métier.
+
+**Le constat de départ :** à l'étape 3, tout le projet dbt était appelé « silver ». En réalité, le staging fait le travail de la silver (nettoyer, typer, garder la dernière version), et les marts (`fct_`, `dim_`) relèvent de la **gold**, comme dans la convention Databricks. Et l'étoile n'était qu'amorcée : une seule dimension, l'année, la catégorie et le secteur restant écrits en clair dans les faits.
+
+**Les couches après cette étape :**
+
+| Couche | Où | Contenu |
+| --- | --- | --- |
+| Bronze | volume `bronze` (Parquet), puis `raw.consommation_region` | copie fidèle de l'API, toutes les versions |
+| Silver | schéma `silver` | `stg_enedis__consommation_region` (vue) + le seed `categories_consommation` |
+| Gold | schéma `gold` | le modèle en étoile et un agrégat (tables) |
+
+Les schémas Postgres portent maintenant le nom des couches (`+schema: silver` / `+schema: gold` dans `dbt_project.yml`). Les dossiers dbt gardent leurs noms usuels, `staging/` et `marts/`.
+
+**Le modèle en étoile :**
+
+```text
+                         dim_categorie
+                   (code + libellé, via un seed)
+                               │
+   dim_annee ───────── fct_consommation ───────── dim_region
+   (indicateur avant/après     │                  (code, nom)
+    ventilation 2018)          │
+                          dim_secteur
+                  (secteur_id → grand secteur + code NAF)
+
+   fct_thermosensibilite_residentielle ── partage dim_annee et dim_region
+   agg_conso_region_annee              ── agrégat prêt pour un tableau de bord
+```
+
+**Fichiers ajoutés ou modifiés dans `transform/` :**
+
+| Fichier | Rôle |
+| --- | --- |
+| `seeds/categories_consommation.csv` | libellés RES / PRO / ENT, absents des données Enedis |
+| `models/marts/dim_annee.sql` | une ligne par année, avec `est_avant_ventilation_secteurs` (constat 12) |
+| `models/marts/dim_categorie.sql` | lit le seed |
+| `models/marts/dim_secteur.sql` | grand secteur + code NAF, clé de substitution `secteur_id` |
+| `models/marts/fct_consommation.sql` | réduite aux clés et aux mesures |
+| `models/marts/agg_conso_region_annee.sql` | consommation par région et par année, moyenne recalculée |
+| `models/marts/_marts.yml` | tests de l'étoile |
+| `tests/assert_agregat_egal_aux_faits.sql` | l'agrégat retombe sur le total des faits, année par année |
+| `tests/assert_*.sql` (5 tests de constats) | pointent désormais vers la silver |
+
+**Les choix de modélisation :**
+
+- **Grain de la table de faits** : une ligne par année × région × catégorie × secteur, vérifié par un test d'unicité.
+- **Clé de substitution** pour le secteur : sa clé naturelle tient sur deux colonnes, dont le code NAF peut être vide. `dbt_utils.generate_surrogate_key` en fait un hachage unique et gère les valeurs vides.
+- **Seed pour les libellés** : les données Enedis ne contiennent que des codes. Le référentiel est versionné dans le dépôt, et le test `relationships` remplace `accepted_values` : un code inconnu dans les faits fait échouer le build.
+- **Mesures additives ou non** : `nb_sites` et `conso_totale_mwh` se somment ; `conso_moyenne_mwh` jamais. L'agrégat recalcule la moyenne par site comme total ÷ sites.
+- **Dimensions conformes** : la thermosensibilité réutilise `dim_annee` et `dim_region`. Deux faits qui partagent leurs dimensions forment une petite constellation.
+- **Chaque couche ses tests** : les constats de l'exploration sont vérifiés en silver, où toutes les colonnes d'origine existent ; la gold vérifie l'intégrité de l'étoile (clés uniques, chaque clé de fait présente dans sa dimension, agrégat égal aux faits).
+
+**Vérifications :**
+
+```bash
+rm -rf transform && unzip ~/Downloads/transform.zip -d .
+GIT_SHA=$(git rev-parse --short HEAD) docker compose build dbt
+docker compose run --rm dbt; echo "code de sortie : $?"
+docker compose exec postgres psql -U enedis -d enedis -c "\dt gold.*"
+
+# Anciens schémas : dbt ne supprime jamais ce qu'il ne gère plus
+docker compose exec postgres psql -U enedis -d enedis -c "drop schema staging cascade; drop schema marts cascade;"
+```
+
+Résultats sur les vraies données : **40 tests sur 40 réussis** (1 seed, 7 tables, 1 vue, 31 tests), code de sortie 0.
+
+| Table | Lignes | Lecture |
+| --- | --- | --- |
+| `fct_consommation` | 9 168 | autant que dans `raw` : aucune ligne perdue ni dupliquée |
+| `dim_annee` | 15 | 15 années publiées |
+| `dim_region` | 12 | les 12 régions (constat 11) |
+| `dim_secteur` | 98 | combinaisons grand secteur × code NAF |
+| `dim_categorie` | 3 | RES, PRO, ENT |
+| `fct_thermosensibilite_residentielle` | 108 | 12 régions × 9 années : la thermosensibilité ne couvre qu'une partie des années (constat 5) |
+| `agg_conso_region_annee` | 180 | 15 années × 12 régions |
+
+**À retenir :**
+
+- **Bronze, silver, gold** : la bronze garde la donnée telle qu'elle est arrivée, la silver la rend propre et fiable, la gold la rend utile pour une question métier.
+- **On choisit d'abord le grain**, puis les dimensions qui le décrivent, puis les mesures. Une mesure non additive se recalcule, elle ne se somme pas.
+- **Un test `relationships` par clé étrangère** : c'est l'intégrité référentielle qu'une base analytique n'impose pas d'elle-même.
+- **dbt ne supprime pas** les objets qu'il ne gère plus : après un renommage de schéma, le ménage est manuel.
+- Le message « *Unable to do partial parsing because saved manifest not found* » est normal en conteneur : `run --rm` jette `target/` à chaque exécution, et dbt relit tout le projet (environ une seconde).
 
 ## Étapes suivantes
 
