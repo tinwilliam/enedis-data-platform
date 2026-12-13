@@ -1,0 +1,11 @@
+# Source de données créée au démarrage de Grafana : aucun clic dans l'interface.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus              # uid fixe : le tableau de bord y fait référence
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090  # nom du service compose, pas localhost
+    isDefault: true
+    editable: false

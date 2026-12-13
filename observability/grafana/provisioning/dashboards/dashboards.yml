@@ -1,0 +1,11 @@
+# Charge au démarrage tous les tableaux de bord JSON du dossier monté.
+apiVersion: 1
+
+providers:
+  - name: enedis
+    folder: Enedis
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false        # la vérité est dans Git, pas dans l'interface
+    options:
+      path: /var/lib/grafana/dashboards

@@ -2,7 +2,7 @@
 
 Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble avec docker compose, jusqu'à lancer toute la plateforme (ingestion, chargement, transformation, supervision) en une seule commande. Chaque étape correspond à un tag Git (`k2-etape-0`, `k2-etape-1`…).
 
-État : étapes 0 à 3b terminées, étapes 4 et 5 à venir.
+État : étapes 0 à 4 terminées, étape 5 à venir.
 
 ## Sommaire
 
@@ -13,6 +13,8 @@ Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble av
 - [Étape 2 — Le chargement du bronze dans Postgres](#étape-2--le-chargement-du-bronze-dans-postgres)
 - [Étape 3 — dbt : couche silver et tests de qualité](#étape-3--dbt--couche-silver-et-tests-de-qualité)
 - [Étape 3b — Modélisation dimensionnelle : le schéma en étoile](#étape-3b--modélisation-dimensionnelle--le-schéma-en-étoile)
+- [Étape 4 — Observabilité : Prometheus et Grafana](#étape-4--observabilité--prometheus-et-grafana)
+- [Explorer la plateforme](#explorer-la-plateforme)
 - [Étapes suivantes](#étapes-suivantes)
 - [Pièges rencontrés](#pièges-rencontrés)
 
@@ -23,7 +25,7 @@ Tout se pilote **depuis la racine du dépôt**, où se trouve `compose.yaml`. On
 Deux familles d'images cohabitent dans la stack :
 
 - **les images construites** à partir du code du projet (`build: ./ingestion`) : `ingest`, `load` et `dbt` ;
-- **les images téléchargées toutes prêtes** (`image: …`) : Postgres, puis Prometheus, Grafana et l'exporter. Elles viennent de différents registres : Docker Hub (images officielles comme `postgres`, ou d'éditeurs vérifiés comme `grafana/grafana`), Quay pour l'exporter.
+- **les images téléchargées toutes prêtes** (`image: …`) : Postgres, postgres-exporter, Prometheus et Grafana. Elles viennent de différents registres : Docker Hub (images officielles comme `postgres`, ou d'éditeurs comme `prom/prometheus` et `grafana/grafana`), Quay pour l'exporter.
 
 Dans tous les cas, on **épingle une version précise**, jamais `latest`.
 
@@ -438,11 +440,171 @@ Résultats sur les vraies données : **40 tests sur 40 réussis** (1 seed, 7 tab
 - **dbt ne supprime pas** les objets qu'il ne gère plus : après un renommage de schéma, le ménage est manuel.
 - Le message « *Unable to do partial parsing because saved manifest not found* » est normal en conteneur : `run --rm` jette `target/` à chaque exécution, et dbt relit tout le projet (environ une seconde).
 
+## Étape 4 — Observabilité : Prometheus et Grafana
+
+**But :** superviser Postgres avec des métriques et un tableau de bord dont toute la configuration est versionnée. Personne ne clique dans Grafana pour créer une source de données : un `docker compose up` sur une autre machine recrée tout à l'identique.
+
+**Les trois services :**
+
+```text
+[ postgres ] ◀── [ postgres-exporter ] ◀── [ prometheus ] ◀── [ grafana ]
+                  traduit les stats       interroge toutes    affiche les
+                  Postgres en métriques   les 15 s (pull)     tableaux de bord
+```
+
+| Service | Image | Port sur l'hôte |
+| --- | --- | --- |
+| postgres-exporter | `quay.io/prometheuscommunity/postgres-exporter:v0.20.1` | aucun : interne à la stack |
+| Prometheus | `prom/prometheus:v3.16.0` | `${PROMETHEUS_HOST_PORT:-9090}` |
+| Grafana | `grafana/grafana:13.3.1` | `${GRAFANA_HOST_PORT:-3000}` |
+
+**Fichiers :** un nouveau dossier `observability/`, monté en lecture seule dans les conteneurs :
+
+```text
+observability/
+├── prometheus.yml                               # cibles : Prometheus lui-même et l'exporter
+└── grafana/
+    ├── provisioning/datasources/prometheus.yml  # source Prometheus créée au démarrage, uid fixe
+    ├── provisioning/dashboards/dashboards.yml   # charge les tableaux de bord dans le dossier « Enedis »
+    └── dashboards/enedis-postgres.json          # le tableau de bord, versionné
+```
+
+Le tableau de bord « Enedis — Postgres » est écrit sur mesure plutôt qu'importé : les modèles de la communauté contiennent des variables de source à remplir à l'import, qui cassent le provisioning automatique. Il affiche :
+
+| Panneau | Métrique |
+| --- | --- |
+| Postgres joignable (OK / ARRÊTÉ) | `pg_up` |
+| Taille de la base | `pg_database_size_bytes` |
+| Connexions ouvertes, connexions par état | `pg_stat_activity_count` |
+| Démarré depuis | `pg_postmaster_start_time_seconds` |
+| Transactions par seconde | `rate(pg_stat_database_xact_commit[…])` |
+| Lignes par table de la couche gold | `pg_stat_user_tables_n_live_tup` |
+
+Une liste déroulante « Base » se remplit avec les bases que remonte l'exporter : le tableau de bord ne dépend pas du nom choisi dans `.env`.
+
+**Ajouts à `.env.example`** (valeurs fictives ; les vraies valeurs vont dans `.env`, jamais versionné) :
+
+```bash
+GRAFANA_ADMIN_PASSWORD=change-moi
+PROMETHEUS_HOST_PORT=9090
+GRAFANA_HOST_PORT=3000
+```
+
+**Ajout à `compose.yaml`** (sous `dbt`) :
+
+```yaml
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_HOST_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_HOST_PORT:-3000}:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  bronze:
+  prometheus-data:
+  grafana-data:
+```
+
+**Vérifications :**
+
+```bash
+docker compose config --quiet && echo "compose.yaml valide"
+docker compose up -d postgres postgres-exporter prometheus grafana
+docker compose ps
+
+# Métriques de l'exporter (son port n'est pas publié : on passe par le conteneur Prometheus)
+docker compose exec prometheus wget -qO- http://postgres-exporter:9187/metrics | grep n_live_tup | head
+
+# Test de panne : seule la base s'arrête, la supervision reste allumée
+docker compose stop postgres         # le voyant passe à ARRÊTÉ, pg_up à 0
+docker compose start postgres        # retour à OK, pg_up à 1
+```
+
+| Vérification | Attendu | Obtenu |
+| --- | --- | --- |
+| http://localhost:9090/targets | `prometheus` et `postgres` « UP » | OK |
+| Requête `pg_up` dans Prometheus | 1 | 1 |
+| Grafana, dossier « Enedis » | tableau de bord présent sans aucun clic | OK |
+| Métrique `n_live_tup` | les tables de `raw`, `silver` et `gold` | OK : 9 168 lignes dans `raw` et `fct_consommation`, 180 dans l'agrégat |
+| Base arrêtée | voyant ARRÊTÉ, `pg_up` à 0, puis retour à OK | OK |
+
+**À retenir :**
+
+- **Prometheus tire, il ne reçoit pas** (modèle *pull*) : il interroge chaque cible toutes les 15 secondes. Ça convient aux services permanents, pas aux jobs batch, qui ne vivent qu'une minute.
+- **L'exporter fait l'interprète** entre Postgres et Prometheus. Et c'est lui qui signale la panne : il continue de tourner et renvoie `pg_up 0`. Un service arrêté ne peut pas annoncer lui-même qu'il est arrêté.
+- **Configuration en lecture seule, données dans des volumes** : la configuration vient de Git (`:ro`) ; l'historique des métriques et l'état de Grafana vivent dans `prometheus-data` et `grafana-data`.
+- **Un port non publié n'est joignable qu'entre conteneurs** : l'exporter n'a pas besoin d'être visible depuis l'hôte, seul Prometheus lui parle.
+- **Une supervision dont on n'a jamais vu l'alerte se déclencher n'est pas une supervision testée.**
+- **Savoir expliquer chaque chiffre** : les connexions ouvertes passent de 3 à 1 après la panne (seul l'exporter se reconnecte tout seul), puis remontent quand le client SQL de VS Code se reconnecte.
+
+## Explorer la plateforme
+
+| Outil | Adresse | Disponible |
+| --- | --- | --- |
+| Grafana | http://localhost:3000 (utilisateur `admin`, mot de passe de `.env`) | en continu |
+| Prometheus | http://localhost:9090 | en continu |
+| Documentation dbt et graphe de lignage | http://localhost:8080 | pendant que la commande ci-dessous tourne |
+| Postgres | `localhost:${POSTGRES_HOST_PORT}`, identifiants de `.env` | en continu, via un client SQL (ici l'extension PostgreSQL de VS Code) |
+
+```bash
+# Documentation dbt : modèles, colonnes, tests et graphe de lignage raw → silver → gold
+docker compose run --rm -p 8080:8080 --entrypoint sh dbt \
+  -c "dbt docs generate && dbt docs serve --host 0.0.0.0 --port 8080 --no-browser"
+```
+
+`--entrypoint sh` remplace l'entrypoint `dbt` de l'image pour enchaîner deux commandes ; `--host 0.0.0.0` est indispensable, sinon le serveur n'écoute que sur le `localhost` du conteneur, injoignable depuis l'hôte.
+
+Exemple de requête sur l'étoile :
+
+```sql
+select
+    a.annee,
+    c.libelle_categorie,
+    sum(f.nb_sites)                                    as nb_sites,
+    round(sum(f.conso_totale_mwh)::numeric / 1e6, 2)   as conso_twh,
+    round((sum(f.conso_totale_mwh) / sum(f.nb_sites))::numeric, 2) as conso_moyenne_mwh
+from gold.fct_consommation f
+join gold.dim_annee     a using (annee)
+join gold.dim_categorie c using (code_categorie)
+where not a.est_avant_ventilation_secteurs
+group by a.annee, c.libelle_categorie
+order by a.annee, c.libelle_categorie;
+```
+
 ## Étapes suivantes
 
 | Étape | Contenu |
 | --- | --- |
-| 4 | Observabilité : postgres-exporter, Prometheus et Grafana configurés par fichiers |
 | 5 | Une seule commande : enchaînement des jobs, Makefile, test depuis un clone neuf, ADR 0002 |
 
 ## Pièges rencontrés
@@ -460,3 +622,6 @@ Résultats sur les vraies données : **40 tests sur 40 réussis** (1 seed, 7 tab
 | `dbt deps` échoue au build avec le code 2, sans aucun message | `WORKDIR` crée `/usr/app` au nom de root et `COPY --chown` ne change que les fichiers copiés : l'utilisateur `app` ne peut pas y créer `dbt_packages/` | `mkdir /usr/app && chown app:app /usr/app` avant `WORKDIR` ; relancer avec `--progress=plain` pour voir les erreurs |
 | `pull access denied for enedis-transform` après un build raté | Sans image locale, compose cherche l'image sur Docker Hub, où elle n'existe pas | Ce n'est pas une erreur à part : corriger le build |
 | L'image `ghcr.io/dbt-labs/dbt-postgres` ne convient pas | Plus publiée après la version 1.9, trop ancienne pour la syntaxe `arguments:` des tests | Image dbt construite par le projet, versions épinglées |
+| `http://localhost:9187/metrics` ne répond pas | Le port de l'exporter n'est pas publié (`9187/tcp` sans `0.0.0.0:…->` dans `docker compose ps`) | Passer par un autre conteneur : `docker compose exec prometheus wget -qO- http://postgres-exporter:9187/metrics` |
+| Le test de panne ne montre rien | `docker compose stop` sans nom de service arrête toute la stack, supervision comprise | `docker compose stop postgres` |
+| Nouveau mot de passe Grafana ignoré | `GF_SECURITY_ADMIN_PASSWORD` n'est lu qu'au premier démarrage, puis stocké dans le volume `grafana-data` | Le changer dans l'interface, ou recréer le volume |

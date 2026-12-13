@@ -3,6 +3,8 @@
 ![Docker Compose](https://img.shields.io/badge/Docker_Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL_17-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![dbt](https://img.shields.io/badge/dbt_1.12-FF694B?style=for-the-badge&logo=dbt&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-E6522C?style=for-the-badge&logo=prometheus&logoColor=white)
+![Grafana](https://img.shields.io/badge/Grafana-F46800?style=for-the-badge&logo=grafana&logoColor=white)
 ![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)
 
 # enedis-data-platform — Une plateforme de données de bout en bout sur l'open data Enedis
@@ -14,7 +16,7 @@ Construction pas à pas d'une plateforme de données complète sur les données 
 | Brique | Contenu | État |
 | --- | --- | --- |
 | **Kata 1 — Ingestion** | Job Python idempotent (API Enedis → Parquet), image Docker optimisée en 7 étapes, exploration du bronze | Terminé |
-| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt, Prometheus et Grafana | En cours (étapes 0 à 3b sur 5) |
+| **Kata 2 — Plateforme en une commande** | Stack docker compose : Postgres, ingestion, chargement, dbt, Prometheus et Grafana | En cours (étapes 0 à 4 sur 5) |
 | Kata 3 — CI/CD | GitHub Actions : tests, build, scan des vulnérabilités, publication des images | À venir |
 | Cloud | Bronze sur S3, infrastructure en Terraform, Glue et Athena | À venir |
 
@@ -34,7 +36,7 @@ Construction pas à pas d'une plateforme de données complète sur les données 
                  SERVICES PERMANENTS (tournent en continu, avec healthcheck)
 
   [ postgres ] ◀── [ postgres-exporter ] ◀── [ prometheus ] ◀── [ grafana ]
-   ✅ étape 0                         étape 4
+   ✅ étape 0                        ✅ étape 4
 ```
 
 Principes retenus :
@@ -58,6 +60,8 @@ docker compose ps                  # attendre « healthy »
 docker compose run --rm ingest     # récupère les données Enedis dans le volume bronze
 docker compose run --rm load       # copie la dernière version du bronze dans Postgres (schéma raw)
 docker compose run --rm dbt        # construit les couches silver et gold, et lance les 40 tests
+
+docker compose up -d postgres-exporter prometheus grafana   # supervision
 ```
 
 Les deux jobs sont idempotents : relancer `ingest` ne télécharge rien tant qu'Enedis n'a pas publié de nouvelle version, et relancer `load` ne recharge pas une version déjà présente dans Postgres. `dbt` attend que `load` ait réussi avant de démarrer.
@@ -84,6 +88,17 @@ La table de faits a pour grain une ligne par année × région × catégorie × 
 
 Les 40 tests vérifient deux choses : en silver, les constats de l'exploration du bronze (12 régions chaque année, total = sites × moyenne, rupture de 2018…) ; en gold, l'intégrité de l'étoile (clés uniques, chaque clé de fait présente dans sa dimension, agrégat égal aux faits). Sur les données réelles, tous passent. Si une future publication d'Enedis en casse un, `dbt` s'arrête avec le code 1 et la donnée fausse ne se propage pas.
 
+### Supervision
+
+Postgres est supervisé par postgres-exporter, Prometheus et Grafana, configurés entièrement par fichiers (`observability/`) : la source de données et le tableau de bord « Enedis — Postgres » sont créés au démarrage, sans aucun clic. Le tableau de bord montre la disponibilité de la base, sa taille, ses connexions, ses transactions et le nombre de lignes de chaque table gold. Le test de panne est fait : base arrêtée, le voyant passe à « ARRÊTÉ » en moins d'une minute.
+
+| Outil | Adresse |
+| --- | --- |
+| Grafana | http://localhost:3000 (utilisateur `admin`) |
+| Prometheus | http://localhost:9090 |
+| Documentation dbt et lignage | http://localhost:8080 (à la demande, voir le journal du kata 2) |
+| Postgres | `localhost:${POSTGRES_HOST_PORT}`, avec un client SQL |
+
 ### Configuration (`.env`)
 
 | Variable | Rôle | Exemple |
@@ -93,6 +108,9 @@ Les 40 tests vérifient deux choses : en silver, les constats de l'exploration d
 | `POSTGRES_PASSWORD` | Mot de passe (à choisir) | — |
 | `POSTGRES_HOST_PORT` | Port publié sur la machine hôte | `15432` |
 | `DATASET_ID` | Jeu de données Enedis à ingérer | `consommation-electrique-par-secteur-dactivite-region` |
+| `GRAFANA_ADMIN_PASSWORD` | Mot de passe de l'administrateur Grafana (à choisir, lu au premier démarrage) | — |
+| `PROMETHEUS_HOST_PORT` | Port publié de Prometheus | `9090` |
+| `GRAFANA_HOST_PORT` | Port publié de Grafana | `3000` |
 
 Depuis la machine hôte (client SQL, notebook), Postgres est joignable sur `localhost:${POSTGRES_HOST_PORT}`. Entre conteneurs, il l'est sur `postgres:5432`.
 
@@ -100,13 +118,14 @@ Depuis la machine hôte (client SQL, notebook), Postgres est joignable sur `loca
 
 ```text
 enedis-data-platform/
-├── compose.yaml              # la stack (postgres, ingest, load, dbt ; supervision à venir)
+├── compose.yaml              # la stack : postgres, ingest, load, dbt, exporter, Prometheus, Grafana
 ├── .env.example              # variables à recopier dans .env
 ├── ingestion/                # kata 1 : job d'ingestion, Dockerfile, tests, notebook d'exploration
 │   ├── README.md
 │   └── docs/                 # journal du kata 1 et ADR 0001
 ├── load/                     # kata 2 : job de chargement bronze → Postgres, Dockerfile, tests
 ├── transform/                # kata 2 : projet dbt (silver, gold en étoile, tests de qualité) et son image
+├── observability/            # kata 2 : configuration Prometheus et Grafana (provisioning, tableau de bord)
 └── docs/
     └── kata-compose.md       # journal du kata 2
 ```
