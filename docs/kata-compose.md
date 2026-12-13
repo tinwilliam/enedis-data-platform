@@ -2,7 +2,7 @@
 
 Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble avec docker compose, jusqu'à lancer toute la plateforme (ingestion, chargement, transformation, supervision) en une seule commande. Chaque étape correspond à un tag Git (`k2-etape-0`, `k2-etape-1`…).
 
-État : étapes 0 à 2 terminées, étapes 3 à 5 à venir.
+État : étapes 0 à 3 terminées, étapes 4 et 5 à venir.
 
 ## Sommaire
 
@@ -11,6 +11,7 @@ Journal pour refaire le kata : faire travailler plusieurs conteneurs ensemble av
 - [Étape 0 — Postgres : volume, secrets et healthcheck](#étape-0--postgres--volume-secrets-et-healthcheck)
 - [Étape 1 — Le job d'ingestion dans compose](#étape-1--le-job-dingestion-dans-compose)
 - [Étape 2 — Le chargement du bronze dans Postgres](#étape-2--le-chargement-du-bronze-dans-postgres)
+- [Étape 3 — dbt : couche silver et tests de qualité](#étape-3--dbt--couche-silver-et-tests-de-qualité)
 - [Étapes suivantes](#étapes-suivantes)
 - [Pièges rencontrés](#pièges-rencontrés)
 
@@ -20,8 +21,8 @@ Tout se pilote **depuis la racine du dépôt**, où se trouve `compose.yaml`. On
 
 Deux familles d'images cohabitent dans la stack :
 
-- **les images construites** à partir du code du projet (`build: ./ingestion`) : `ingest`, puis `load` ;
-- **les images téléchargées toutes prêtes** (`image: …`) : Postgres, puis dbt, Prometheus, Grafana et l'exporter. Elles viennent de différents registres : Docker Hub (images officielles comme `postgres`, ou d'éditeurs vérifiés comme `grafana/grafana`), GHCR pour dbt, Quay pour l'exporter.
+- **les images construites** à partir du code du projet (`build: ./ingestion`) : `ingest`, `load` et `dbt` ;
+- **les images téléchargées toutes prêtes** (`image: …`) : Postgres, puis Prometheus, Grafana et l'exporter. Elles viennent de différents registres : Docker Hub (images officielles comme `postgres`, ou d'éditeurs vérifiés comme `grafana/grafana`), Quay pour l'exporter.
 
 Dans tous les cas, on **épingle une version précise**, jamais `latest`.
 
@@ -33,6 +34,7 @@ docker compose up -d <service>        # démarre un service permanent en arrièr
 docker compose run --rm <service>     # lance un job ponctuel, puis supprime son conteneur
 docker compose run --rm --no-deps <service>   # idem, sans démarrer les dépendances (tests de panne)
 docker compose config --volumes       # liste les volumes nommés déclarés
+docker compose build --progress=plain <service>   # build avec la sortie complète de chaque RUN (indispensable pour déboguer)
 docker compose ps -a                  # état de tous les conteneurs, y compris les jobs terminés
 docker compose logs -f <service>      # suit les logs d'un service
 docker compose down                   # supprime les conteneurs, CONSERVE les volumes
@@ -249,11 +251,109 @@ Le staging dbt (étape 3) devra renommer **les deux**. La leçon : chercher tout
 - **Idempotence par version** : on ne recharge pas une version déjà présente, et la vérification se fait dans la même transaction que l'écriture. Un chargement à moitié fait est annulé en entier.
 - **Le code de sortie est le contrat avec l'orchestrateur** : 0 = succès, 1 = échec. C'est sur lui que reposera l'enchaînement `ingest → load → dbt` de l'étape 5.
 
+## Étape 3 — dbt : couche silver et tests de qualité
+
+**But :** transformer `raw` en une couche silver propre, et traduire en tests automatiques les constats de l'exploration. Le notebook disait « voici ce qu'on a vu » ; dbt vérifie désormais à chaque exécution que c'est toujours vrai.
+
+**Fichiers :** un nouveau dossier `transform/`, le projet dbt :
+
+```text
+transform/
+├── Dockerfile              # image dbt du projet (voir plus bas)
+├── .dockerignore
+├── requirements.txt        # dbt-core 1.12.8, dbt-postgres 1.11.0
+├── dbt_project.yml         # variables nb_regions = 12, annee_rupture = 2018
+├── profiles.yml            # connexion via variables d'environnement : aucun secret, donc versionné
+├── packages.yml            # dbt_utils 1.4.2, version exacte
+├── macros/generate_schema_name.sql   # schémas « staging » et « marts » sans préfixe
+├── models/
+│   ├── staging/            # _sources.yml + stg_enedis__consommation_region (vue)
+│   └── marts/              # fct_consommation, dim_region, fct_thermosensibilite_residentielle (tables) + _marts.yml
+└── tests/                  # 5 tests singuliers, un par constat
+```
+
+Les deux couches :
+
+| Couche | Schéma | Matérialisation | Rôle |
+| --- | --- | --- | --- |
+| Staging | `staging` | vue | dernière version de `raw` seulement, colonnes typées et renommées, colonnes techniques Data Fair écartées |
+| Marts | `marts` | tables | `fct_consommation` (grain : année × région × catégorie × grand secteur × NAF), `dim_region`, `fct_thermosensibilite_residentielle` (résidentiel seulement) |
+
+Le staging renomme les **deux colonnes tronquées** par Postgres (constat 18, découvert à l'étape 2).
+
+Les tests, chacun relié à un constat du notebook :
+
+| Test | Type | Constat |
+| --- | --- | --- |
+| clé unique (année, région, catégorie, grand secteur, NAF) | générique (`dbt_utils`) | 7 |
+| `not_null`, `accepted_values` sur la catégorie, relation vers `dim_region` | génériques | 1, 7 |
+| une ligne par région et par année dans la thermosensibilité | générique (`dbt_utils`) | 5 |
+| `assert_annee_dans_les_bornes` | singulier | 1 |
+| `assert_conso_moyenne_coherente` (total = sites × moyenne, à 1 %) | singulier | 8 |
+| `assert_regions_chaque_annee` (12 régions chaque année) | singulier | 11 |
+| `assert_petit_professionnel_avant_rupture` (rien après 2018) | singulier | 12 |
+| `assert_valeurs_positives` | singulier | 14 |
+
+**L'image dbt est construite par le projet.** Les images officielles de dbt Labs sur GHCR s'arrêtent à la version 1.9, trop ancienne pour la syntaxe `arguments:` des tests génériques. Le Dockerfile reprend donc le modèle des autres images : base Python figée par digest, versions épinglées, utilisateur non-root, et `dbt deps` lancé **pendant le build**, pour que l'exécution n'ait pas besoin d'Internet.
+
+**Ajout à `compose.yaml`** (sous `load`) :
+
+```yaml
+  dbt:
+    build:
+      context: ./transform
+      args:
+        VERSION: ${VERSION:-dev}
+        GIT_SHA: ${GIT_SHA:-unknown}
+    image: enedis-transform:${VERSION:-dev}
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      load:
+        condition: service_completed_successfully
+```
+
+Et dans `.gitignore` : `transform/target/`, `transform/logs/`, `transform/dbt_packages/` (utiles si dbt tourne hors de Docker).
+
+**Vérifications :**
+
+```bash
+GIT_SHA=$(git rev-parse --short HEAD) docker compose build --progress=plain dbt
+
+docker compose run --rm dbt; echo "code de sortie : $?"
+#  Done. PASS=20 WARN=0 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=20
+#  code de sortie : 0
+
+# Les tables de la couche silver (remplacer enedis par l'utilisateur et la base choisis dans .env)
+docker compose exec postgres psql -U enedis -d enedis -c "\dt marts.*"
+#  dim_region, fct_consommation, fct_thermosensibilite_residentielle
+
+# Casser un constat volontairement, sans reconstruire l'image
+docker compose run --rm dbt build --vars '{nb_regions: 11}'; echo "code de sortie : $?"
+#  FAIL sur assert_regions_chaque_annee, code de sortie : 1
+```
+
+Sur les vraies données Enedis : **20 tests sur 20 réussis** (3 tables, 1 vue, 16 tests), en moins d'une seconde. Le premier build a pris environ 6 minutes, presque entièrement pour installer dbt ; les builds suivants réutilisent cette couche.
+
+**À retenir :**
+
+- **`service_completed_successfully`** : `run dbt` relance d'abord `load` (« déjà chargée »), et ne démarre dbt que si `load` s'est terminé avec le code 0. Les codes de sortie pilotent la chaîne.
+- **`dbt build`** enchaîne modèles et tests dans l'ordre des dépendances : si un test échoue sur un modèle, les modèles qui en dépendent ne sont pas construits. Une donnée fausse ne se propage pas.
+- **Un test qui n'a jamais échoué ne prouve rien** : d'où le test volontairement cassé avec `--vars`, qui change une variable pour une seule exécution.
+- **La silver ne lit que la dernière version, `raw` les garde toutes** : on peut reconstruire la silver d'une version passée en changeant une ligne du staging.
+- **Chaque test cite son constat** : le lien entre exploration et production est explicite.
+- **Image construite plutôt que téléchargée** quand l'image officielle n'est plus maintenue : on garde la main sur les versions, au prix d'un premier build plus long.
+- **`--progress=plain`** affiche la sortie de chaque `RUN` : sans lui, BuildKit peut masquer le message d'erreur.
+
 ## Étapes suivantes
 
 | Étape | Contenu |
 | --- | --- |
-| 3 | dbt : couche silver et tests de qualité issus des constats de l'exploration (dont le renommage des deux colonnes tronquées) |
 | 4 | Observabilité : postgres-exporter, Prometheus et Grafana configurés par fichiers |
 | 5 | Une seule commande : enchaînement des jobs, Makefile, test depuis un clone neuf, ADR 0002 |
 
@@ -269,3 +369,6 @@ Le staging dbt (étape 3) devra renommer **les deux**. La leçon : chercher tout
 | `psql: … No such file or directory` juste après un `up` | Postgres pas encore prêt, surtout sur un volume neuf à initialiser | Attendre l'état `healthy` |
 | Pas d'avertissement sur les noms de colonnes trop longs | Postgres tronque à 63 caractères et envoie un simple `NOTICE`, que psycopg n'affiche pas | Requête sur `information_schema.columns` avec `length(column_name) = 63` |
 | `.DS_Store` apparaît en *modified* malgré le `.gitignore` | Il avait été commité avant d'être ignoré ; le `.gitignore` ne concerne que les fichiers non suivis | `git rm --cached .DS_Store` (déjà indexé, pas besoin de `git add`), commit séparé, contrôle avec `git check-ignore -v .DS_Store` |
+| `dbt deps` échoue au build avec le code 2, sans aucun message | `WORKDIR` crée `/usr/app` au nom de root et `COPY --chown` ne change que les fichiers copiés : l'utilisateur `app` ne peut pas y créer `dbt_packages/` | `mkdir /usr/app && chown app:app /usr/app` avant `WORKDIR` ; relancer avec `--progress=plain` pour voir les erreurs |
+| `pull access denied for enedis-transform` après un build raté | Sans image locale, compose cherche l'image sur Docker Hub, où elle n'existe pas | Ce n'est pas une erreur à part : corriger le build |
+| L'image `ghcr.io/dbt-labs/dbt-postgres` ne convient pas | Plus publiée après la version 1.9, trop ancienne pour la syntaxe `arguments:` des tests | Image dbt construite par le projet, versions épinglées |
